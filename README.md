@@ -18,11 +18,18 @@
 ## 빠른 실행
 
 ```bash
-# 전체 수집 실행 (사전 검증 테스트 25건 자동 통과 후 수집)
+# 전체 수집 실행 (사전 검증 테스트 26건 자동 통과 후 수집)
 central-docs
 
-# launchd / 주기 실행용: 로컬 Git 스냅샷 자동 커밋 + 경고 시 macOS 알림
+# launchd / 주기 실행용: 로컬 Git 스냅샷 자동 커밋 + 경고 시 macOS 알림 (+ 선택적 원격 push)
 central-docs --git-snapshot --notify
+central-docs --git-snapshot --git-push --notify
+
+# macOS launchd 백그라운드 자동 수집 설치 / 상태 확인 / 해제 (기본 3시간 주기)
+central-docs --install-launchd
+central-docs --install-launchd --launchd-interval 3600 --git-push
+central-docs --launchd-status
+central-docs --uninstall-launchd
 
 # 단위·통합·AST 정합성 테스트만 단독 실행
 central-docs --test

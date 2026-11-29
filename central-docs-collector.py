@@ -6,7 +6,7 @@
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-11-06'
-# updated_date: '2026-11-29'
+# updated_date: '2026-11-30'
 # ---
 # [설계 메모]
 # 기존 배너 정보: File Name = central-docs-collector.py, Author = coralstay, Updated At = 2026-10-29.
@@ -48,8 +48,14 @@
 #   7) 스캔할 워크스페이스(-w) 또는 저장할 타겟 폴더(-t) 직접 지정
 #      $ ~/githubs/dev-tools/central-docs-collector/central-docs-collector.py -w ~/githubs -t ~/central-docs
 #
-#   8) launchd 자동 실행용: 로컬 Git 스냅샷 자동 커밋(--git-snapshot) + 경고 시 macOS 알림(--notify)
+#   8) launchd 자동 실행용: 로컬 Git 스냅샷 자동 커밋(--git-snapshot) + 경고 시 macOS 알림(--notify) + 선택적 원격 push(--git-push)
 #      $ ~/githubs/dev-tools/central-docs-collector/central-docs-collector.py --git-snapshot --notify
+#
+#   9) macOS launchd 백그라운드 에이전트 설치 / 상태 확인 / 해제 (기본 3시간 = 10800초)
+#      $ central-docs --install-launchd
+#      $ central-docs --install-launchd --launchd-interval 3600 --git-push
+#      $ central-docs --launchd-status
+#      $ central-docs --uninstall-launchd
 #
 # ■ 수동 커스터마이징 방법 (파일 추가/제외하고 싶을 때)
 #   - 아래 [섹션 1] 사용자 설정(USER CONFIGURATION)의 상수 집합(set)에
@@ -139,6 +145,9 @@
 # │ GEMINI_HOME                  │ Path                    │ 글로벌 Gemini/Antigravity 루트 (~/.gemini)     │
 # │ CODEX_HOME                   │ Path                    │ 글로벌 Codex CLI 루트 (~/.codex)               │
 # │ CURSOR_HOME                  │ Path                    │ 글로벌 Cursor 루트 (~/.cursor)                 │
+# │ LAUNCHD_LABEL                │ str                     │ macOS launchd 에이전트 식별자                  │
+# │ LAUNCH_AGENTS_DIR            │ Path                    │ macOS LaunchAgents 경로 (~/Library/LaunchAgents)│
+# │ LAUNCHD_LOGS_DIR             │ Path                    │ launchd 로그 저장 경로 (~/Library/Logs)        │
 # │ CURSOR_QUERY_RE              │ re.Pattern[str]         │ Cursor 로그의 <user_query> 본문 추출 정규식    │
 # │ CURSOR_TS_RE                 │ re.Pattern[str]         │ Cursor 로그의 <timestamp> 추출 정규식          │
 # │ DECISION_DIGEST_SUBCATS      │ set[str]                │ 결정사항 통합 뷰(DECISIONS_INDEX) 포함 세부분류│
@@ -214,8 +223,11 @@
 # │ write_prompt_hierarchy_directory(...)       │ prompt-hierarchy/ 5계층(SPEC·INDEX·템플릿) 디렉터리 생성  │
 # │ write_prompt_hierarchy_markdown(...) ->Path │ L0~L4 프롬프트 계층 인덱스 및 논문 근거 문서 생성         │
 # │ generate_coverage_audit_markdown(...)       │ 누락 감사 리포트(COVERAGE_AUDIT.md) 및 단조증가 검증      │
-# │ commit_local_git_snapshot(...) -> bool      │ ~/central-docs 로컬 Git 스냅샷 자동 커밋(--git-snapshot)  │
+# │ commit_local_git_snapshot(...) -> bool      │ ~/central-docs 로컬 Git 스냅샷 커밋 및 선택 push          │
 # │ send_macos_notification(title, msg) -> None │ 경고/실패 시 macOS 네이티브 알림 전송(--notify)           │
+# │ install_launchd_agent(...) -> Path          │ macOS LaunchAgent plist 생성 및 launchctl 등록            │
+# │ uninstall_launchd_agent() -> bool           │ macOS LaunchAgent 해제 및 plist 파일 제거                 │
+# │ print_launchd_status() -> int               │ macOS LaunchAgent 등록 상태 및 최근 로그 출력             │
 # │ generate_index_markdown(...) -> Path        │ 카테고리/프로젝트/저장소 통계 및 링크가 담긴 INDEX.md 생성│
 # │ _validate_target_dir(ws_root, target_dir)   │ 타겟 폴더가 워크스페이스 내부/상위/홈인지 안전 검증       │
 # │ _clean_previous_managed_files(...)          │ 재수집 전 이전 MANIFEST 기준 파일 또는 고아 파일 정리     │
@@ -229,9 +241,11 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
+import plistlib
 import re
 import shutil
 import sqlite3
@@ -239,9 +253,8 @@ import subprocess
 import sys
 import unicodedata
 from dataclasses import asdict, dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
-
 
 # ==============================================================================
 # [섹션 1] 사용자 설정 (USER CONFIGURATION)
@@ -255,6 +268,9 @@ CLAUDE_HOME: Path = Path.home() / ".claude"                            # Claude 
 GEMINI_HOME: Path = Path.home() / ".gemini"                            # Gemini / Antigravity 글로벌 홈 경로
 CODEX_HOME: Path = Path.home() / ".codex"                              # Codex CLI 글로벌 홈 경로
 CURSOR_HOME: Path = Path.home() / ".cursor"                            # Cursor 글로벌 홈 경로
+LAUNCHD_LABEL: str = "com.coralstay.central-docs"                      # macOS launchd 백그라운드 에이전트 라벨
+LAUNCH_AGENTS_DIR: Path = Path.home() / "Library" / "LaunchAgents"     # macOS 사용자 LaunchAgents 디렉터리
+LAUNCHD_LOGS_DIR: Path = Path.home() / "Library" / "Logs"              # launchd 실행 로그 저장 경로
 MAX_FLAT_FILENAME_BYTES: int = 240                                     # macOS APFS 255B 제한 대응 안전 상한
 
 # 1-2. 6대 수집 관점(Category) 정의
@@ -859,9 +875,7 @@ def is_secret_or_blocked(path: Path) -> bool:
         return True
     if lower_name.startswith(".env.") and lower_name != ".env.example":
         return True
-    if name.startswith(".DS_Store") or name.startswith("._"):
-        return True
-    return False
+    return name.startswith((".DS_Store", "._"))
 
 
 def should_skip_path(path: Path, root: Path) -> bool:
@@ -956,7 +970,7 @@ def build_flat_filename(
 
     ext = Path(candidate).suffix
     stem = candidate[: len(candidate) - len(ext)] if ext else candidate
-    short_hash = hashlib.sha1(f"{origin_scope}:{_nfc(display_rel_path)}".encode("utf-8")).hexdigest()[:8]  # ---- 2
+    short_hash = hashlib.sha1(f"{origin_scope}:{_nfc(display_rel_path)}".encode()).hexdigest()[:8]  # ---- 2
     suffix = f"~{short_hash}{ext}"
     target_stem_bytes = max_bytes - len(suffix.encode("utf-8"))
 
@@ -1343,7 +1357,7 @@ def _scan_antigravity_global() -> list[tuple[Path, str, str, str, str, str]]:
             for conv_dir in sorted(brain_dir.iterdir()):
                 if not conv_dir.is_dir() or conv_dir.name.startswith("."):
                     continue
-                candidate_files = list(sorted(conv_dir.iterdir()))
+                candidate_files = sorted(conv_dir.iterdir())
                 scratch_dir = conv_dir / "scratch"
                 if scratch_dir.is_dir():
                     candidate_files.extend(sorted(scratch_dir.rglob("*")))
@@ -1465,24 +1479,20 @@ def _parse_timestamp(raw_ts: object, fallback_mtime: float = 0.0) -> tuple[str, 
         ts_val = float(raw_ts)
         if ts_val > 1e11:
             ts_val /= 1000.0
-        try:
-            return datetime.fromtimestamp(ts_val).strftime("%Y-%m-%d %H:%M:%S"), ts_val
-        except Exception:
-            pass
+        with contextlib.suppress(OSError, OverflowError, ValueError):
+            return datetime.fromtimestamp(ts_val, tz=UTC).astimezone().strftime("%Y-%m-%d %H:%M:%S"), ts_val
     elif isinstance(raw_ts, str) and raw_ts.strip():
         s = raw_ts.strip()
-        try:
+        with contextlib.suppress(OSError, OverflowError, ValueError):
             if s.endswith("Z"):
                 s = s[:-1] + "+00:00"
             dt = datetime.fromisoformat(s)
             if dt.tzinfo is not None:
                 dt = dt.astimezone()
             return dt.strftime("%Y-%m-%d %H:%M:%S"), dt.timestamp()
-        except Exception:
-            pass
 
     if fallback_mtime > 0:
-        return datetime.fromtimestamp(fallback_mtime).strftime("%Y-%m-%d %H:%M:%S"), fallback_mtime
+        return datetime.fromtimestamp(fallback_mtime, tz=UTC).astimezone().strftime("%Y-%m-%d %H:%M:%S"), fallback_mtime
     return "unknown", 0.0
 
 
@@ -1539,15 +1549,11 @@ def _read_sqlite_readonly(db_path: Path, query: str) -> list[tuple]:
     if not db_path.is_file():
         return []
     for uri_suffix in ("mode=ro&immutable=1", "mode=ro"):
-        con = None
-        try:
-            con = sqlite3.connect(f"file:{db_path}?{uri_suffix}", uri=True)
+        with (
+            contextlib.suppress(sqlite3.Error, OSError),
+            contextlib.closing(sqlite3.connect(f"file:{db_path}?{uri_suffix}", uri=True)) as con,
+        ):
             return con.execute(query).fetchall()
-        except Exception:
-            continue
-        finally:
-            if con is not None:
-                con.close()
     return []
 
 
@@ -1600,7 +1606,7 @@ def load_existing_prompt_records(dataset_path: Path) -> list[PromptRecord]:  # -
                 line = line.strip()
                 if not line:
                     continue
-                try:
+                with contextlib.suppress(json.JSONDecodeError, ValueError, TypeError, AttributeError):
                     obj = json.loads(line)
                     text = str(obj.get("prompt_text") or "").strip()
                     if not text:
@@ -1617,8 +1623,6 @@ def load_existing_prompt_records(dataset_path: Path) -> list[PromptRecord]:  # -
                             prompt_text=text,
                         )
                     )
-                except Exception:
-                    continue
     except OSError:
         return []
     return records
@@ -1662,7 +1666,7 @@ def extract_all_prompt_records(existing_records: list[PromptRecord] | None = Non
             return
         if PURE_PASTED_PLACEHOLDER_RE.match(cleaned):
             return
-        if project.startswith("/private/tmp/") or project.startswith("/tmp/"):
+        if project.startswith(("/private/tmp/", "/tmp/")):
             return
 
         sid = session_id or "-"
@@ -1714,7 +1718,7 @@ def extract_all_prompt_records(existing_records: list[PromptRecord] | None = Non
         last_cwd = "global-claude"
         with jf.open("r", encoding="utf-8", errors="replace") as f:
             for line in f:
-                try:
+                with contextlib.suppress(json.JSONDecodeError, ValueError, TypeError, AttributeError):
                     obj = json.loads(line)
                     if obj.get("cwd"):
                         last_cwd = str(obj["cwd"])
@@ -1731,8 +1735,6 @@ def extract_all_prompt_records(existing_records: list[PromptRecord] | None = Non
                         str(jf),
                         text,
                     )
-                except Exception:
-                    continue
 
     # 2) Claude 훅 세션 로그 (~/.claude/hooks-logs/sessions/*.jsonl)
     hook_sessions_dir = CLAUDE_HOME / "hooks-logs" / "sessions"
@@ -1744,7 +1746,7 @@ def extract_all_prompt_records(existing_records: list[PromptRecord] | None = Non
             session_cwd = "global-claude"
             with hf.open("r", encoding="utf-8", errors="replace") as f:
                 for line in f:
-                    try:
+                    with contextlib.suppress(json.JSONDecodeError, ValueError, TypeError, AttributeError):
                         obj = json.loads(line)
                         if obj.get("event") == "session_start" and obj.get("cwd"):
                             session_cwd = str(obj["cwd"])
@@ -1756,8 +1758,6 @@ def extract_all_prompt_records(existing_records: list[PromptRecord] | None = Non
                                 ts_iso, sort_ts, "Claude Code", "hook-session",
                                 session_cwd, hf.stem, str(hf), str(obj.get("prompt") or ""),
                             )
-                    except Exception:
-                        continue
 
     # 3) Claude 전역 history.jsonl (트랜스크립트에 없는 세션 보완)
     claude_hist = CLAUDE_HOME / "history.jsonl"
@@ -1765,7 +1765,7 @@ def extract_all_prompt_records(existing_records: list[PromptRecord] | None = Non
         mtime = claude_hist.stat().st_mtime
         with claude_hist.open("r", encoding="utf-8", errors="replace") as f:
             for line in f:
-                try:
+                with contextlib.suppress(json.JSONDecodeError, ValueError, TypeError, AttributeError):
                     obj = json.loads(line)
                     ts_iso, sort_ts = _parse_timestamp(obj.get("timestamp"), mtime)
                     add_record(
@@ -1775,8 +1775,6 @@ def extract_all_prompt_records(existing_records: list[PromptRecord] | None = Non
                         str(claude_hist),
                         str(obj.get("display") or ""),
                     )
-                except Exception:
-                    continue
 
     # 4) Antigravity CLI & IDE (brain/**/transcript*.jsonl 우선 스캔 후 history.jsonl 보완)
     if GEMINI_HOME.exists():
@@ -1792,14 +1790,12 @@ def extract_all_prompt_records(existing_records: list[PromptRecord] | None = Non
             if hist_f.is_file():
                 with hist_f.open("r", encoding="utf-8", errors="replace") as f:
                     for line in f:
-                        try:
+                        with contextlib.suppress(json.JSONDecodeError, ValueError, TypeError, AttributeError):
                             obj = json.loads(line)
                             cid = str(obj.get("conversationId") or "")
                             ws_val = str(obj.get("workspace") or "")
                             if cid and ws_val:
                                 conv_workspace_map[cid] = ws_val
-                        except Exception:
-                            continue
 
             brain_dir = agy_dir / "brain"
             if brain_dir.is_dir():
@@ -1818,7 +1814,7 @@ def extract_all_prompt_records(existing_records: list[PromptRecord] | None = Non
                     conv_proj = conv_workspace_map.get(conv_id)
                     with trans_file.open("r", encoding="utf-8", errors="replace") as f:
                         for line in f:
-                            try:
+                            with contextlib.suppress(json.JSONDecodeError, ValueError, TypeError, AttributeError):
                                 obj = json.loads(line)
                                 raw_content = str(obj.get("content") or "")
                                 if not conv_proj and ("Active Workspaces:" in raw_content or "Command Working Directory:" in raw_content):
@@ -1835,14 +1831,12 @@ def extract_all_prompt_records(existing_records: list[PromptRecord] | None = Non
                                     conv_proj or f"~/.gemini/{agy_name}/brain/{conv_id[:8]}",
                                     conv_id, str(trans_file), text,
                                 )
-                            except Exception:
-                                continue
 
             if hist_f.is_file():
                 mtime = hist_f.stat().st_mtime
                 with hist_f.open("r", encoding="utf-8", errors="replace") as f:
                     for line in f:
-                        try:
+                        with contextlib.suppress(json.JSONDecodeError, ValueError, TypeError, AttributeError):
                             obj = json.loads(line)
                             ts_iso, sort_ts = _parse_timestamp(obj.get("timestamp"), mtime)
                             add_record(
@@ -1852,8 +1846,6 @@ def extract_all_prompt_records(existing_records: list[PromptRecord] | None = Non
                                 str(hist_f),
                                 str(obj.get("display") or ""),
                             )
-                        except Exception:
-                            continue
 
     # 5) Codex CLI (state_5.sqlite + thread_history_1.sqlite + sessions/**/*.jsonl)  # ---- 15
     if CODEX_HOME.exists():
@@ -1870,7 +1862,7 @@ def extract_all_prompt_records(existing_records: list[PromptRecord] | None = Non
                 hist_db,
                 "SELECT thread_id, created_at_ms, item_json FROM thread_items WHERE item_type = 'userMessage'",
             ):
-                try:
+                with contextlib.suppress(json.JSONDecodeError, ValueError, TypeError, AttributeError):
                     payload = json.loads(str(item_json))
                     text = _extract_codex_text(payload.get("content"))
                     if not text:
@@ -1881,8 +1873,6 @@ def extract_all_prompt_records(existing_records: list[PromptRecord] | None = Non
                         codex_cwd_map.get(str(tid), "global-codex"),
                         str(tid or "-"), str(hist_db), text,
                     )
-                except Exception:
-                    continue
 
         codex_sessions_dir = CODEX_HOME / "sessions"
         if codex_sessions_dir.is_dir():
@@ -1894,7 +1884,7 @@ def extract_all_prompt_records(existing_records: list[PromptRecord] | None = Non
                 sess_cwd = "global-codex"
                 with jf.open("r", encoding="utf-8", errors="replace") as f:
                     for line in f:
-                        try:
+                        with contextlib.suppress(json.JSONDecodeError, ValueError, TypeError, AttributeError):
                             obj = json.loads(line)
                             etype = obj.get("type")
                             payload = obj.get("payload")
@@ -1915,8 +1905,6 @@ def extract_all_prompt_records(existing_records: list[PromptRecord] | None = Non
                                         ts_iso, sort_ts, "Codex", "codex-session",
                                         sess_cwd, sess_id, str(jf), text,
                                     )
-                        except Exception:
-                            continue
 
     # 6) Cursor (~/.cursor/projects/*/agent-transcripts/**/*.jsonl)
     cursor_projects_dir = CURSOR_HOME / "projects"
@@ -1929,7 +1917,7 @@ def extract_all_prompt_records(existing_records: list[PromptRecord] | None = Non
             proj_label = _normalize_cursor_project_slug(rel_parts[0]) if rel_parts else "global-cursor"
             with jf.open("r", encoding="utf-8", errors="replace") as f:
                 for line in f:
-                    try:
+                    with contextlib.suppress(json.JSONDecodeError, ValueError, TypeError, AttributeError):
                         obj = json.loads(line)
                         if obj.get("role") != "user":
                             continue
@@ -1943,8 +1931,6 @@ def extract_all_prompt_records(existing_records: list[PromptRecord] | None = Non
                             ts_iso, sort_ts, "Cursor", "cursor-transcript",
                             proj_label, jf.stem, str(jf), text,
                         )
-                    except Exception:
-                        continue
 
     # 7) 기존 아카이브(Append-only) 레코드 병합: 원본이 TTL 삭제돼도 과거 기록 보존
     if existing_records:
@@ -2055,7 +2041,7 @@ def write_codex_memories_goals_archive(target_dir: Path) -> list[CollectedItem]:
         "SELECT thread_id, goal_id, objective, status FROM thread_goals",
     )
 
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now_str = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
     out_path = target_dir / "decision__EXTRACTED__CODEX_MEMORIES_GOALS.md"
     lines: list[str] = [
         "# 🧠 Codex 메모리 및 목표 아카이브 (`~/.codex/*.sqlite`)",
@@ -2102,7 +2088,7 @@ def write_codex_memories_goals_archive(target_dir: Path) -> list[CollectedItem]:
             flat_filename=out_path.name,
             extension=".md",
             size_bytes=stat.st_size,
-            modified_at=datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M"),
+            modified_at=datetime.fromtimestamp(stat.st_mtime, tz=UTC).astimezone().strftime("%Y-%m-%d %H:%M"),
             sha256=compute_sha256(out_path),
         )
     ]
@@ -2119,7 +2105,7 @@ def write_extracted_prompt_archives(target_dir: Path, records: list[PromptRecord
     반환값:
         list[CollectedItem]: 생성된 4종 아카이브 파일의 `CollectedItem` 메타데이터 리스트
     """
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now_str = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
     created_files: list[tuple[Path, str, str]] = []
 
     claude_records = [r for r in records if r.tool == "Claude Code"]
@@ -2273,7 +2259,7 @@ def write_extracted_prompt_archives(target_dir: Path, records: list[PromptRecord
                 flat_filename=fpath.name,
                 extension=fpath.suffix.lower(),
                 size_bytes=stat.st_size,
-                modified_at=datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M"),
+                modified_at=datetime.fromtimestamp(stat.st_mtime, tz=UTC).astimezone().strftime("%Y-%m-%d %H:%M"),
                 sha256=compute_sha256(fpath),
             )
         )
@@ -2318,7 +2304,7 @@ def _resolve_repo_bucket(project: str, display_rel_path: str, known_repos: set[s
         for repo in sorted(known_repos, key=len, reverse=True):
             repo_token = repo.replace("/", "-").replace("_", "-").lower()
             comp_token = repo.replace("/", "-components-").replace("_", "-").lower()
-            if seg_l.endswith("-" + repo_token) or seg_l.endswith("-" + comp_token) or seg_l == repo_token:
+            if seg_l.endswith(("-" + repo_token, "-" + comp_token)) or seg_l == repo_token:
                 return repo
         for alias, target_repo in sorted(LEGACY_PROJECT_ALIASES.items(), key=lambda kv: len(kv[0]), reverse=True):
             alias_tok = alias.replace("_", "-").lower()
@@ -2437,9 +2423,9 @@ def extract_git_commit_logs(workspace_root: Path) -> dict[str, list[dict[str, st
                 check=False,
                 timeout=15,
             )
-            if res.returncode != 0 or not res.stdout.strip():
-                continue
-        except Exception:
+        except (OSError, subprocess.SubprocessError):
+            res = None
+        if res is None or res.returncode != 0 or not res.stdout.strip():
             continue
 
         entries: list[dict[str, str]] = []
@@ -2481,7 +2467,7 @@ def write_by_repo_structure_and_decisions_index(  # ---- 16
     """
     by_repo_dir = target_dir / "by-repo"
     by_repo_dir.mkdir(parents=True, exist_ok=True)
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now_str = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
     commits_map = commits_by_repo or {}
 
     known_repos = {
@@ -2715,7 +2701,7 @@ def write_references_directory(target_dir: Path) -> Path:
     """
     ref_dir = target_dir / "references"
     ref_dir.mkdir(parents=True, exist_ok=True)
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now_str = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
 
     # 1) chip-huyen-ai-engineering.md
     ch_lines: list[str] = [
@@ -2780,7 +2766,7 @@ def write_references_directory(target_dir: Path) -> Path:
         "",
         f"- **최종 갱신**: `{now_str}`",
         "- **저작권 원칙**: `coralstay-software-factory/design/참고-노트/README.md` 기준 준수 — **원문 PDF·HTML·초록 전문 사본을 보관하지 않고**, 원문 URL 링크·정확한 라이선스·자기 말로 쓴 한국어 읽기 노트만 보관합니다.",
-        f"- **상위 목차**: [`references/README.md`](./README.md) · [`chip-huyen-ai-engineering.md`](./chip-huyen-ai-engineering.md)",
+        "- **상위 목차**: [`references/README.md`](./README.md) · [`chip-huyen-ai-engineering.md`](./chip-huyen-ai-engineering.md)",
     ]
     if bib_file.is_file():
         pp_lines.append(f"- **공식 BibTeX 서지 메타데이터**: [`papers/BIBLIOGRAPHY.bib`]({_to_file_uri(bib_file)})")
@@ -2872,7 +2858,7 @@ def write_prompt_hierarchy_directory(
     """
     ph_dir = target_dir / "prompt-hierarchy"
     ph_dir.mkdir(parents=True, exist_ok=True)
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now_str = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
     total_commits = sum(len(v) for v in commits_by_repo.values())
 
     readme_lines: list[str] = [
@@ -2996,7 +2982,7 @@ def write_prompt_hierarchy_directory(
             f"# 📑 `{ldir}` 전 저장소 통합 자산 인덱스",
             "",
             f"- **갱신 일시**: `{now_str}`",
-            f"- **규약 및 템플릿**: [`LAYER_SPEC.md`](./LAYER_SPEC.md)",
+            "- **규약 및 템플릿**: [`LAYER_SPEC.md`](./LAYER_SPEC.md)",
             f"- **배치된 실물 파일**: **{len(placed_map):,}개**",
             "",
         ]
@@ -3076,7 +3062,7 @@ def write_prompt_hierarchy_markdown(
         L0~L4 프롬프트·컨텍스트 계층구조 전체 현황과 Chip Huyen 저서·핵심 논문 근거를 담은
         `PROMPT_HIERARCHY.md`를 생성합니다.
     """
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now_str = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
     out_path = target_dir / "PROMPT_HIERARCHY.md"
     total_commits = sum(len(v) for v in commits_by_repo.values())
 
@@ -3134,7 +3120,7 @@ def generate_coverage_audit_markdown(  # ---- 20
         워크스페이스 및 글로벌 AI 경로의 누락 여부(미분류 문서 0건 확인), Claude/Cursor TTL 보존 상태,
         직전 스냅샷 대비 단조 증가 불변식(Monotonicity Guard)을 검증하여 `COVERAGE_AUDIT.md`를 생성합니다.
     """
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now_str = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
     audit_path = target_dir / "COVERAGE_AUDIT.md"
     collected_resolved = {Path(it.source_path).resolve() for it in items if it.source_path}
     doc_exts = {".md", ".markdown", ".adoc", ".rst", ".org"}
@@ -3213,7 +3199,7 @@ def generate_coverage_audit_markdown(  # ---- 20
                     claude_ttl_status = "미설정 (Claude 기본 30일 자동 삭제 — 단, Append-only 병합으로 아카이브 영구 보존 활성)"
                 else:
                     claude_ttl_status = f"`cleanupPeriodDays = {ttl_val}` (+ Append-only 영구 보존 활성)"
-            except Exception:
+            except (OSError, json.JSONDecodeError, ValueError, TypeError, AttributeError):
                 claude_ttl_status = "파싱 불가 (+ Append-only 영구 보존 활성)"
         else:
             claude_ttl_status = "settings.json 없음"
@@ -3260,11 +3246,18 @@ def generate_coverage_audit_markdown(  # ---- 20
     return audit_path, warnings
 
 
-def commit_local_git_snapshot(target_dir: Path, file_count: int, prompt_count: int, commit_count: int) -> bool:
+def commit_local_git_snapshot(
+    target_dir: Path,
+    file_count: int,
+    prompt_count: int,
+    commit_count: int,
+    push_remote: bool = False,
+) -> bool:
     """
     역할:
         `--git-snapshot` 지정 시 중앙 저장소(`~/central-docs`)에 로컬 Git 저장소를 초기화하고
         변경 사항이 있을 때만 비대화형 스냅샷 커밋(`commit.gpgsign=false`)을 남깁니다.
+        `push_remote=True`이고 `origin` 원격 저장소가 설정되어 있으면 원격 브랜치로 자동 push합니다.
         launchd 백그라운드 실행 시 사람 Touch ID 키가 절대 호출되지 않도록 로컬 설정을 격리합니다.
     """
     git_bin = shutil.which("git")
@@ -3284,24 +3277,48 @@ def commit_local_git_snapshot(target_dir: Path, file_count: int, prompt_count: i
 
     subprocess.run([git_bin, "-C", str(target_dir), "add", "-A"], capture_output=True, text=True, check=False)
     st = subprocess.run([git_bin, "-C", str(target_dir), "status", "--porcelain"], capture_output=True, text=True, check=False)
-    if not st.stdout.strip():
-        return False
+    committed = False
+    if st.stdout.strip():
+        now_str = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M")
+        msg = f"snapshot: {now_str} (files={file_count}, prompts={prompt_count}, git_commits={commit_count})"
+        res = subprocess.run(
+            [
+                git_bin, "-C", str(target_dir),
+                "-c", "commit.gpgsign=false",
+                "-c", "user.name=central-docs-snapshot",
+                "-c", "user.email=central-docs@local",
+                "commit", "-m", msg,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        committed = res.returncode == 0
 
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
-    msg = f"snapshot: {now_str} (files={file_count}, prompts={prompt_count}, git_commits={commit_count})"
-    res = subprocess.run(
-        [
-            git_bin, "-C", str(target_dir),
-            "-c", "commit.gpgsign=false",
-            "-c", "user.name=central-docs-snapshot",
-            "-c", "user.email=central-docs@local",
-            "commit", "-m", msg,
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    return res.returncode == 0
+    if push_remote:
+        remote_chk = subprocess.run(
+            [git_bin, "-C", str(target_dir), "remote", "get-url", "origin"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if remote_chk.returncode == 0 and remote_chk.stdout.strip():
+            push_res = subprocess.run(
+                [git_bin, "-C", str(target_dir), "push", "-u", "origin", "HEAD"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+            if push_res.returncode == 0:
+                print("☁️ 원격 백업 push 완료 (origin)")
+            else:
+                err_msg = (push_res.stderr or push_res.stdout).strip().splitlines()[:1]
+                print(f"⚠️ 원격 push 실패 (로컬 스냅샷은 유지됨): {err_msg[0] if err_msg else 'unknown error'}")
+        else:
+            print("ℹ️ --git-push 생략: origin 원격 저장소가 아직 설정되지 않았습니다 (Private 원격 연결 권장).")
+
+    return committed
 
 
 def send_macos_notification(title: str, message: str) -> None:
@@ -3316,7 +3333,7 @@ def send_macos_notification(title: str, message: str) -> None:
         return
     safe_title = title.replace('"', "'")
     safe_msg = message.replace('"', "'")[:200]
-    try:
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
         subprocess.run(
             [osascript, "-e", f'display notification "{safe_msg}" with title "{safe_title}"'],
             capture_output=True,
@@ -3324,8 +3341,143 @@ def send_macos_notification(title: str, message: str) -> None:
             check=False,
             timeout=5,
         )
-    except Exception:
-        pass
+
+
+def install_launchd_agent(interval_seconds: int = 10800, git_push: bool = False) -> Path:  # ---- 22
+    """
+    역할:
+        macOS 사용자 LaunchAgent(`~/Library/LaunchAgents/com.coralstay.central-docs.plist`)를 생성하고
+        `launchctl bootstrap`으로 등록하여 무인 백그라운드 자동 수집을 활성화합니다.
+    """
+    if sys.platform != "darwin":
+        raise RuntimeError("macOS(darwin) 환경에서만 --install-launchd를 지원합니다.")
+    if interval_seconds < 60:
+        raise ValueError(f"launchd 실행 주기(--launchd-interval)는 최소 60초 이상이어야 합니다: {interval_seconds}")
+
+    LAUNCH_AGENTS_DIR.mkdir(parents=True, exist_ok=True)
+    LAUNCHD_LOGS_DIR.mkdir(parents=True, exist_ok=True)
+
+    home_str = str(Path.home())
+    bin_shim = Path.home() / "githubs" / "bin" / "central-docs"
+    exec_path = bin_shim if bin_shim.exists() else Path(__file__).resolve()
+
+    prog_args = [str(exec_path), "--git-snapshot", "--notify"]
+    if git_push:
+        prog_args.append("--git-push")
+
+    plist_data = {
+        "Label": LAUNCHD_LABEL,
+        "ProgramArguments": prog_args,
+        "StartInterval": int(interval_seconds),
+        "RunAtLoad": True,
+        "ProcessType": "Background",
+        "StandardOutPath": str(LAUNCHD_LOGS_DIR / "central-docs.log"),
+        "StandardErrorPath": str(LAUNCHD_LOGS_DIR / "central-docs.err.log"),
+        "EnvironmentVariables": {
+            "HOME": home_str,
+            "LANG": "ko_KR.UTF-8",
+            "LC_ALL": "ko_KR.UTF-8",
+            "PYTHONUTF8": "1",
+            "PATH": f"{home_str}/githubs/bin:{home_str}/.asdf/shims:/opt/homebrew/bin:/usr/bin:/bin",
+        },
+    }
+
+    plist_path = LAUNCH_AGENTS_DIR / f"{LAUNCHD_LABEL}.plist"
+    with plist_path.open("wb") as f:
+        plistlib.dump(plist_data, f, sort_keys=True)
+
+    uid = os.getuid()
+    domain_target = f"gui/{uid}"
+    service_target = f"{domain_target}/{LAUNCHD_LABEL}"
+    launchctl = shutil.which("launchctl") or "/bin/launchctl"
+
+    subprocess.run([launchctl, "bootout", service_target], capture_output=True, text=True, check=False)
+    res = subprocess.run([launchctl, "bootstrap", domain_target, str(plist_path)], capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout).strip()
+        raise RuntimeError(f"launchctl bootstrap 실패 (rc={res.returncode}): {detail}")
+
+    print(f"✅ macOS launchd 에이전트 설치 완료: {plist_path}")
+    print(f"   • 라벨      : {LAUNCHD_LABEL} ({domain_target})")
+    print(f"   • 실행 주기 : {interval_seconds:,}초 ({interval_seconds / 3600:.1f}시간) + 로그인 시 즉시 1회(RunAtLoad)")
+    print(f"   • 실행 명령 : {' '.join(prog_args)}")
+    print(f"   • 로그 파일 : {LAUNCHD_LOGS_DIR / 'central-docs.log'}")
+    return plist_path
+
+
+def uninstall_launchd_agent() -> bool:
+    """
+    역할:
+        등록된 macOS LaunchAgent를 `launchctl bootout`으로 해제하고 plist 파일을 삭제합니다.
+    """
+    if sys.platform != "darwin":
+        raise RuntimeError("macOS(darwin) 환경에서만 --uninstall-launchd를 지원합니다.")
+
+    uid = os.getuid()
+    service_target = f"gui/{uid}/{LAUNCHD_LABEL}"
+    launchctl = shutil.which("launchctl") or "/bin/launchctl"
+    subprocess.run([launchctl, "bootout", service_target], capture_output=True, text=True, check=False)
+
+    plist_path = LAUNCH_AGENTS_DIR / f"{LAUNCHD_LABEL}.plist"
+    if plist_path.is_file():
+        plist_path.unlink()
+        print(f"🗑️ macOS launchd 에이전트 해제 및 plist 삭제 완료: {plist_path}")
+        return True
+
+    print(f"ℹ️ 등록된 plist 파일이 없습니다: {plist_path}")
+    return False
+
+
+def print_launchd_status() -> int:
+    """
+    역할:
+        macOS LaunchAgent plist 설정, `launchctl print` 활성 상태 및 최근 로그 요약을 출력합니다.
+    반환값:
+        int: 활성 상태이면 0, 미설치/비활성이면 1
+    """
+    if sys.platform != "darwin":
+        print("⚠️ macOS(darwin) 환경에서만 --launchd-status를 지원합니다.")
+        return 1
+
+    plist_path = LAUNCH_AGENTS_DIR / f"{LAUNCHD_LABEL}.plist"
+    print(f"📋 LaunchAgent 상태 점검 ({LAUNCHD_LABEL})")
+    if not plist_path.is_file():
+        print(f"  • plist 파일 : ❌ 미설치 ({plist_path})")
+        return 1
+
+    print(f"  • plist 파일 : ✅ 존재 ({plist_path})")
+    with contextlib.suppress(OSError, ValueError, plistlib.InvalidFileException), plist_path.open("rb") as f:
+        pdata = plistlib.load(f)
+        interval = pdata.get("StartInterval", "unknown")
+        pargs = " ".join(str(x) for x in pdata.get("ProgramArguments", []))
+        print(f"  • 실행 주기  : {interval}초 | RunAtLoad={pdata.get('RunAtLoad', False)}")
+        print(f"  • 실행 명령  : {pargs}")
+
+    uid = os.getuid()
+    service_target = f"gui/{uid}/{LAUNCHD_LABEL}"
+    launchctl = shutil.which("launchctl") or "/bin/launchctl"
+    res = subprocess.run([launchctl, "print", service_target], capture_output=True, text=True, check=False)
+    if res.returncode == 0:
+        state_line = next((ln.strip() for ln in res.stdout.splitlines() if "state =" in ln), "loaded")
+        exit_line = next((ln.strip() for ln in res.stdout.splitlines() if "last exit code =" in ln), "")
+        runs_line = next((ln.strip() for ln in res.stdout.splitlines() if "runs =" in ln), "")
+        extra = " | ".join(x for x in (state_line, runs_line, exit_line) if x)
+        print(f"  • launchctl  : ✅ 활성 ({extra})")
+    else:
+        print(f"  • launchctl  : ⚠️ 미로드 ({service_target})")
+
+    stdout_log = LAUNCHD_LOGS_DIR / "central-docs.log"
+    stderr_log = LAUNCHD_LOGS_DIR / "central-docs.err.log"
+    if stdout_log.is_file():
+        tail = stdout_log.read_text(encoding="utf-8", errors="replace").splitlines()[-3:]
+        print(f"  • stdout 로그: {stdout_log} ({format_size(stdout_log.stat().st_size)})")
+        for ln in tail:
+            print(f"      {ln}")
+    if stderr_log.is_file():
+        err_size = stderr_log.stat().st_size
+        print(f"  • stderr 로그: {stderr_log} ({format_size(err_size)})")
+
+    return 0 if res.returncode == 0 else 1
 
 
 def generate_index_markdown(
@@ -3348,7 +3500,7 @@ def generate_index_markdown(
     반환값:
         Path: 생성된 `INDEX.md` 파일의 경로
     """
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now_str = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
     index_path = target_dir / "INDEX.md"
     md_total = sum(1 for i in items if i.extension == ".md")
     non_md_total = len(items) - md_total
@@ -3530,15 +3682,13 @@ def _clean_previous_managed_files(target_dir: Path, manifest_path: Path, clean_a
         return
 
     if manifest_path.is_file():
-        try:
+        with contextlib.suppress(OSError, json.JSONDecodeError, ValueError, TypeError, AttributeError):
             prev_data = json.loads(manifest_path.read_text(encoding="utf-8"))
             for prev_item in prev_data.get("items", []):
                 old_file = target_dir / prev_item.get("flat_filename", "")
                 if old_file.is_file():
                     old_file.unlink()
             return
-        except Exception:
-            pass
 
     prefixes = tuple(f"{cat}__" for cat in CATEGORY_META)  # ---- 11
     for existing in target_dir.iterdir():
@@ -3553,6 +3703,7 @@ def collect_all(  # ---- 12
     include_tasks: bool = True,
     clean_all: bool = False,
     git_snapshot: bool = False,
+    git_push: bool = False,
     notify: bool = False,
 ) -> tuple[list[CollectedItem], int, Path, Path]:
     """
@@ -3581,7 +3732,7 @@ def collect_all(  # ---- 12
                 "extracted_prompt_count": int(prev_m.get("extracted_prompt_count", 0)),
                 "decision_digest_count": int(prev_m.get("decision_digest_count", 0)),
             }
-        except Exception:
+        except (OSError, json.JSONDecodeError, ValueError, TypeError, AttributeError):
             prev_stats = {}
     existing_prompts: list[PromptRecord] = (
         load_existing_prompt_records(target_dir / "prompt__EXTRACTED__ALL_PROMPTS_DATASET.jsonl")
@@ -3637,7 +3788,7 @@ def collect_all(  # ---- 12
                 flat_filename=flat_name,
                 extension=resolved.suffix.lower(),
                 size_bytes=stat.st_size,
-                modified_at=datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M"),
+                modified_at=datetime.fromtimestamp(stat.st_mtime, tz=UTC).astimezone().strftime("%Y-%m-%d %H:%M"),
                 sha256=compute_sha256(resolved),
                 hierarchy_layer=classify_hierarchy_layer(category, subcategory, display_rel_path),
             )
@@ -3693,7 +3844,7 @@ def collect_all(  # ---- 12
     decision_digest_count = sum(1 for i in collected_items if i.subcategory in DECISION_DIGEST_SUBCATS)
     total_commits = sum(len(v) for v in commits_by_repo.values())
     manifest_data = {
-        "generated_at": datetime.now().isoformat(),
+        "generated_at": datetime.now().astimezone().isoformat(),
         "workspace_root": str(workspace_root),
         "target_dir": str(target_dir),
         "total_count": len(collected_items),
@@ -3714,8 +3865,14 @@ def collect_all(  # ---- 12
     }
     manifest_path.write_text(json.dumps(manifest_data, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    if git_snapshot:
-        committed = commit_local_git_snapshot(target_dir, len(collected_items), len(prompt_records), total_commits)
+    if git_snapshot or git_push:
+        committed = commit_local_git_snapshot(
+            target_dir,
+            len(collected_items),
+            len(prompt_records),
+            total_commits,
+            push_remote=git_push,
+        )
         if committed:
             print("📸 로컬 Git 스냅샷 커밋 완료 (~/central-docs)")
         else:
@@ -3766,12 +3923,10 @@ def run_keyword_search(target_dir: Path, keyword_raw: str) -> None:
     prompt_matches = []
     with dataset_file.open("r", encoding="utf-8") as f:
         for line in f:
-            try:
+            with contextlib.suppress(json.JSONDecodeError, ValueError, TypeError, AttributeError):
                 rec = json.loads(line)
                 if keyword in _nfc(rec.get("prompt_text", "")).lower() or keyword in _nfc(rec.get("project", "")).lower():
                     prompt_matches.append(rec)
-            except Exception:
-                continue
 
     print(f"\n💬 [프롬프트 본문 검색] '{keyword_raw}' 결과: {len(prompt_matches)}건")
     for pm in prompt_matches[:20]:
@@ -3805,10 +3960,10 @@ def run_self_tests(verbose: bool = False) -> None:
     cmd.append(test_file.name)
 
     if verbose:
-        res = subprocess.run(cmd, cwd=test_file.parent)
+        res = subprocess.run(cmd, cwd=test_file.parent, check=False)
         raise SystemExit(res.returncode)
 
-    res = subprocess.run(cmd, cwd=test_file.parent, capture_output=True, text=True)  # ---- 13
+    res = subprocess.run(cmd, cwd=test_file.parent, capture_output=True, text=True, check=False)  # ---- 13
     if res.returncode != 0:
         print("❌ 사전 검증 테스트(test_central_docs_collector.py) 실패! 수집을 중단합니다:\n")
         print(res.stderr or res.stdout)
@@ -3881,9 +4036,35 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="수집 완료 후 중앙 폴더(~/central-docs)에 로컬 Git 스냅샷 자동 커밋 (변경 시에만)",
     )
     parser.add_argument(
+        "--git-push",
+        action="store_true",
+        help="--git-snapshot 커밋 후 origin 원격 저장소가 설정되어 있으면 자동 push (Private 원격 권장)",
+    )
+    parser.add_argument(
         "--notify",
         action="store_true",
         help="사전 테스트 실패·누락 경고·단조감소 발생 시 macOS 알림 전송",
+    )
+    parser.add_argument(
+        "--install-launchd",
+        action="store_true",
+        help="macOS launchd 백그라운드 자동 수집 에이전트 설치/갱신 (기본 3시간 주기)",
+    )
+    parser.add_argument(
+        "--uninstall-launchd",
+        action="store_true",
+        help="macOS launchd 백그라운드 자동 수집 에이전트 해제 및 plist 파일 제거",
+    )
+    parser.add_argument(
+        "--launchd-status",
+        action="store_true",
+        help="macOS launchd 백그라운드 에이전트 등록 상태 및 최근 로그 확인",
+    )
+    parser.add_argument(
+        "--launchd-interval",
+        type=int,
+        default=10800,
+        help="--install-launchd 실행 주기(초, 기본값: 10800 = 3시간, 최소 60초)",
     )
     return parser
 
@@ -3892,7 +4073,7 @@ def main() -> None:
     """
     역할:
         프로그램 메인 진입점입니다.
-        CLI 옵션을 해석하여 단독 테스트(`--test`), 키워드 검색(`-f`), 또는 전체 수집(`collect_all`)을 수행합니다.
+        CLI 옵션을 해석하여 단독 테스트(`--test`), launchd 관리, 키워드 검색(`-f`), 또는 전체 수집(`collect_all`)을 수행합니다.
     반환값:
         None
     """
@@ -3900,6 +4081,17 @@ def main() -> None:
 
     if args.test:
         run_self_tests(verbose=True)
+
+    if args.install_launchd:
+        install_launchd_agent(interval_seconds=args.launchd_interval, git_push=args.git_push)
+        return
+
+    if args.uninstall_launchd:
+        uninstall_launchd_agent()
+        return
+
+    if args.launchd_status:
+        raise SystemExit(print_launchd_status())
 
     workspace_root = args.workspace.expanduser().resolve()
     target_dir = (
@@ -3931,7 +4123,8 @@ def main() -> None:
         include_global=not args.no_global,
         include_tasks=not args.no_tasks,
         clean_all=args.clean_all,
-        git_snapshot=args.git_snapshot,
+        git_snapshot=args.git_snapshot or args.git_push,
+        git_push=args.git_push,
         notify=args.notify,
     )
 
@@ -3943,7 +4136,7 @@ def main() -> None:
         print(f"  - {cat_title:<36}: 총 {len(cat_items):>3}개 (MD {md_cnt:>3}개 / 비-MD {non_md_cnt:>3}개)")
 
     if not args.no_global:
-        print(f"\n💬 [프롬프트 전수 추출 결과]")
+        print("\n💬 [프롬프트 전수 추출 결과]")
         print(f"  - Claude · Antigravity · Codex · Cursor 통합 고유 프롬프트: 총 {prompt_count:,}건 추출 완료")
         print(f"  - 전체 시계열 마크다운: {target_dir / 'prompt__EXTRACTED__ALL_PROMPTS_TIMELINE.md'}")
         print(f"  - Claude 프로젝트별  : {target_dir / 'prompt__EXTRACTED__CLAUDE_PROMPTS_BY_PROJECT.md'}")
@@ -4050,3 +4243,7 @@ if __name__ == "__main__":  # pragma: no cover
 #   설명: Chip Huyen 공식 저서·GitHub·블로그·도구 링크와 핵심 논문을 references/에 자동 생성(커스텀 파일 보존)하고,
 #   설명: prompt-hierarchy/00-L0..04-L4/ 아래 계층 규약·템플릿(LAYER_SPEC.md)과 전수 목록(LAYER_INDEX.md)을 영구 저장한다.
 #   관련: CHIP_HUYEN_REFERENCES, HIERARCHY_LAYER_SPECS, write_references_directory(), write_prompt_hierarchy_directory()
+# 22 macOS launchd 자가 설치·관리 및 선택적 원격 백업 push
+#   설명: --install-launchd/--uninstall-launchd/--launchd-status로 새 맥북에서도 단일 명령으로 백그라운드 스케줄러를
+#   설명: 재현·관리할 수 있으며, Private origin 원격이 연결된 경우 --git-push로 로컬 스냅샷을 무인 원격 백업할 수 있다.
+#   관련: LAUNCHD_LABEL, LAUNCH_AGENTS_DIR, install_launchd_agent(), uninstall_launchd_agent(), print_launchd_status()

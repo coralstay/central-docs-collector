@@ -5,7 +5,7 @@
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-11-06'
-# updated_date: '2026-11-29'
+# updated_date: '2026-11-30'
 # ---
 # [설계 메모]
 # 기존 배너 정보: File Name = test_central_docs_collector.py.
@@ -15,6 +15,7 @@ from __future__ import annotations
 import ast
 import importlib.util
 import json
+import plistlib
 import sqlite3
 import subprocess
 import sys
@@ -823,10 +824,12 @@ class TestFullCoverageEdgeCasesAndCLI(unittest.TestCase):
 
         # 5) main() CLI 진입점: --test, --find, 기본 수집 모드
         self._touch(self.ws, "proj/README.md", "# Hello")
-        with mock.patch.object(sys, "argv", ["prog", "--test"]), \
-             mock.patch.object(collector, "run_self_tests", side_effect=SystemExit(0)):
-            with self.assertRaises(SystemExit):
-                collector.main()
+        with (
+            mock.patch.object(sys, "argv", ["prog", "--test"]),
+            mock.patch.object(collector, "run_self_tests", side_effect=SystemExit(0)),
+            self.assertRaises(SystemExit),
+        ):
+            collector.main()
 
         with mock.patch.object(sys, "argv", ["prog", "-w", str(self.ws), "-t", str(self.target), "-f", "db"]):
             collector.main()
@@ -1061,6 +1064,87 @@ class TestFullCoverageEdgeCasesAndCLI(unittest.TestCase):
         self.assertTrue((self.target / ".git").is_dir())
         self.assertTrue(custom_ref.is_file())
         self.assertIn("my-custom-paper-note.md", (self.target / "references" / "README.md").read_text(encoding="utf-8"))
+
+    def test_launchd_management_and_git_push(self) -> None:
+        mock_agents_dir = self.root / "LaunchAgents"
+        mock_logs_dir = self.root / "Logs"
+        mock_ok = mock.MagicMock(returncode=0, stdout="state = waiting\nruns = 3\nlast exit code = 0\n", stderr="")
+
+        # 1) 최소 주기(60초) 미만 거부 검증
+        with (
+            mock.patch.object(collector.sys, "platform", "darwin"),
+            self.assertRaises(ValueError),
+        ):
+            collector.install_launchd_agent(interval_seconds=30)
+
+        # 2) 설치 -> 상태 확인 -> 해제 전체 라이프사이클 검증 (launchctl 모킹)
+        with (
+            mock.patch.object(collector.sys, "platform", "darwin"),
+            mock.patch.object(collector, "LAUNCH_AGENTS_DIR", mock_agents_dir),
+            mock.patch.object(collector, "LAUNCHD_LOGS_DIR", mock_logs_dir),
+            mock.patch.object(collector.subprocess, "run", return_value=mock_ok) as m_run,
+        ):
+            plist_path = collector.install_launchd_agent(interval_seconds=3600, git_push=True)
+            self.assertTrue(plist_path.is_file())
+            with plist_path.open("rb") as f:
+                pdata = plistlib.load(f)
+            self.assertEqual(pdata["Label"], collector.LAUNCHD_LABEL)
+            self.assertEqual(pdata["StartInterval"], 3600)
+            self.assertIn("--git-snapshot", pdata["ProgramArguments"])
+            self.assertIn("--notify", pdata["ProgramArguments"])
+            self.assertIn("--git-push", pdata["ProgramArguments"])
+            self.assertTrue(any("bootstrap" in c.args[0] for c in m_run.call_args_list))
+
+            (mock_logs_dir / "central-docs.log").write_text("line1\nline2\n", encoding="utf-8")
+            (mock_logs_dir / "central-docs.err.log").write_text("", encoding="utf-8")
+            self.assertEqual(collector.print_launchd_status(), 0)
+
+            self.assertTrue(collector.uninstall_launchd_agent())
+            self.assertFalse(plist_path.exists())
+            self.assertFalse(collector.uninstall_launchd_agent())
+            self.assertEqual(collector.print_launchd_status(), 1)
+
+        # 3) --git-push: origin 미설정 시 안전 생략 + 로컬 bare origin 연결 시 자동 push 검증
+        snap_dir = self.root / "snap_repo"
+        snap_dir.mkdir(parents=True)
+        (snap_dir / "INDEX.md").write_text("# Index v1\n", encoding="utf-8")
+        self.assertTrue(collector.commit_local_git_snapshot(snap_dir, 1, 0, 0, push_remote=True))
+
+        bare_remote = self.root / "central-docs-remote.git"
+        subprocess.run(["git", "init", "--bare", "-b", "main", str(bare_remote)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(snap_dir), "remote", "add", "origin", str(bare_remote)], check=True, capture_output=True)
+        (snap_dir / "INDEX.md").write_text("# Index v2\n", encoding="utf-8")
+        self.assertTrue(collector.commit_local_git_snapshot(snap_dir, 1, 0, 0, push_remote=True))
+        rev_chk = subprocess.run(
+            ["git", "--git-dir", str(bare_remote), "rev-parse", "--verify", "refs/heads/main"],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(rev_chk.returncode, 0)
+
+        # 4) main() CLI 라우팅 검증 (--install-launchd / --launchd-status / --uninstall-launchd)
+        with (
+            mock.patch.object(sys, "argv", ["prog", "--install-launchd", "--launchd-interval", "7200", "--git-push"]),
+            mock.patch.object(collector, "install_launchd_agent") as m_inst,
+        ):
+            collector.main()
+            m_inst.assert_called_once_with(interval_seconds=7200, git_push=True)
+
+        with (
+            mock.patch.object(sys, "argv", ["prog", "--uninstall-launchd"]),
+            mock.patch.object(collector, "uninstall_launchd_agent") as m_uninst,
+        ):
+            collector.main()
+            m_uninst.assert_called_once()
+
+        with (
+            mock.patch.object(sys, "argv", ["prog", "--launchd-status"]),
+            mock.patch.object(collector, "print_launchd_status", return_value=0),
+            self.assertRaises(SystemExit) as cm_st,
+        ):
+            collector.main()
+        self.assertEqual(cm_st.exception.code, 0)
 
 
 if __name__ == "__main__":
