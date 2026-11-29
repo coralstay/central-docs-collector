@@ -2725,22 +2725,67 @@ def write_references_directory(target_dir: Path) -> Path:
         "6. **RAG & 에이전트 메모리 계층 (Ch.6)**: 유한 컨텍스트 윈도우를 극복하기 위해 단기 컨텍스트(`L3`)와 외부 장기 메모리(`L1`)·검색/관측(`L4`)을 계층적으로 운영.",
         "",
     ])
+    ch_local_dir = ref_dir / "chip-huyen"
+    if ch_local_dir.is_dir():
+        ch_local_files = sorted(p for p in ch_local_dir.iterdir() if p.is_file() and not p.name.startswith("."))
+        if ch_local_files:
+            ch_lines.extend([
+                "## 3. 로컬 저장 공식 아카이브 (`references/chip-huyen/`)",
+                "",
+                "| 파일 | 크기 | 바로가기 |",
+                "| :--- | ---: | :--- |",
+            ])
+            for lf in ch_local_files:
+                ch_lines.append(f"| `{lf.name}` | {format_size(lf.stat().st_size)} | [열기]({_to_file_uri(lf)}) |")
+            ch_lines.append("")
     (ref_dir / "chip-huyen-ai-engineering.md").write_text("\n".join(ch_lines), encoding="utf-8")
 
     # 2) prompt-hierarchy-papers.md
+    pdfs_dir = ref_dir / "papers" / "pdfs"
+    notes_dir = ref_dir / "papers" / "notes"
+    bib_file = ref_dir / "papers" / "BIBLIOGRAPHY.bib"
+    pdf_files = sorted(pdfs_dir.glob("*.pdf")) if pdfs_dir.is_dir() else []
+    note_files = sorted(notes_dir.glob("*.md")) if notes_dir.is_dir() else []
+
     pp_lines: list[str] = [
         "# 🎓 프롬프트 · 컨텍스트 계층구조 핵심 논문 & 엔지니어링 문헌",
         "",
         f"- **최종 갱신**: `{now_str}`",
         f"- **상위 목차**: [`references/README.md`](./README.md) · [`chip-huyen-ai-engineering.md`](./chip-huyen-ai-engineering.md)",
-        "",
-        "## 핵심 논문 및 가이드 목록",
-        "",
-        "| 저자 / 연도 | 논문 · 문헌 (링크) | 핵심 근거 및 본 아카이브(`L0`~`L4`) 반영 지점 |",
-        "| :--- | :--- | :--- |",
     ]
-    for author, title, url, summary in HIERARCHY_REFERENCES:
-        pp_lines.append(f"| **{author}** | [{title}]({url}) | {summary} |")
+    if bib_file.is_file():
+        pp_lines.append(f"- **공식 BibTeX 모음**: [`papers/BIBLIOGRAPHY.bib`]({_to_file_uri(bib_file)})")
+    pp_lines.extend([
+        "",
+        "## 핵심 논문 및 가이드 목록 (원문 + 로컬 PDF · 한글 정리 노트)",
+        "",
+        "| # | 저자 / 연도 | 논문 · 문헌 (원문) | 로컬 PDF · 정리 노트 | 핵심 근거 및 본 아카이브(`L0`~`L4`) 반영 지점 |",
+        "| :-: | :--- | :--- | :--- | :--- |",
+    ])
+    for idx, (author, title, url, summary) in enumerate(HIERARCHY_REFERENCES, start=1):
+        local_links: list[str] = []
+        arxiv_m = re.search(r"(\d{4}\.\d{4,5})", url)
+        if arxiv_m:
+            aid = arxiv_m.group(1)
+            for pf in pdf_files:
+                if aid in pf.name:
+                    local_links.append(f"[PDF ({format_size(pf.stat().st_size)})]({_to_file_uri(pf)})")
+                    break
+        elif "anthropic.com" in url:
+            ag = ref_dir / "guides" / "anthropic-effective-context-engineering.md"
+            if ag.is_file():
+                local_links.append(f"[전문 MD]({_to_file_uri(ag)})")
+        elif "oreilly.com" in url:
+            cs = ref_dir / "chip-huyen" / "aie-book-chapter-summaries.md"
+            if cs.is_file():
+                local_links.append(f"[공식 요약]({_to_file_uri(cs)})")
+        prefix = f"{idx:02d}-"
+        for nf in note_files:
+            if nf.name.startswith(prefix):
+                local_links.append(f"[정리 노트]({_to_file_uri(nf)})")
+                break
+        local_col = " · ".join(local_links) if local_links else "-"
+        pp_lines.append(f"| {idx:02d} | **{author}** | [{title}]({url}) | {local_col} | {summary} |")
     pp_lines.append("")
     (ref_dir / "prompt-hierarchy-papers.md").write_text("\n".join(pp_lines), encoding="utf-8")
 
@@ -2753,21 +2798,44 @@ def write_references_directory(target_dir: Path) -> Path:
         "# 📖 Central Docs 레퍼런스 라이브러리 (`references/`)",
         "",
         f"- **최종 갱신**: `{now_str}`",
-        "- **보존 정책**: 자동 생성 레퍼런스 2종은 매 수집마다 최신화되며, 이 폴더에 직접 추가하신 커스텀 레퍼런스 파일은 재수집(`launchd` 포함) 시 삭제되지 않고 보존됩니다.",
+        "- **보존 정책**: 자동 생성 목차 3종은 매 수집마다 최신화되며, 하위 로컬 자료(`papers/`, `chip-huyen/`, `guides/`) 및 직접 추가하신 커스텀 파일은 재수집(`launchd` 포함) 시 삭제되지 않고 보존됩니다.",
         "",
-        "## 기본 수록 레퍼런스",
+        "## 1. 마스터 레퍼런스 목차",
         "",
         "| 파일 | 설명 |",
         "| :--- | :--- |",
         f"| [`chip-huyen-ai-engineering.md`]({_to_file_uri(ref_dir / 'chip-huyen-ai-engineering.md')}) | Chip Huyen *AI Engineering*(2025) 공식 도서·GitHub(`aie-book`)·블로그·Ch.5 추천 도구 링크 15종 및 Ch.5–6 요약 |",
-        f"| [`prompt-hierarchy-papers.md`]({_to_file_uri(ref_dir / 'prompt-hierarchy-papers.md')}) | Instruction Hierarchy · Lost in the Middle · MemGPT · Prompt Report · Promptware · SWE Trajectories · Context Engineering 논문 근거 9종 |",
+        f"| [`prompt-hierarchy-papers.md`]({_to_file_uri(ref_dir / 'prompt-hierarchy-papers.md')}) | 9종 핵심 문헌 요약표 + arXiv 원문 PDF 7편 · 한글 상세 정리 노트 9편 직링크 |",
         "",
-        "## 연결된 프롬프트 계층 디렉터리",
+        "## 2. 연결된 프롬프트 계층 디렉터리",
         "",
         f"- 🏛️ **[프롬프트 5계층 디렉터리 (`prompt-hierarchy/`)]({_to_file_uri(target_dir / 'prompt-hierarchy')})**",
         f"- 📑 **[프롬프트 계층 요약 (`PROMPT_HIERARCHY.md`)]({_to_file_uri(target_dir / 'PROMPT_HIERARCHY.md')})**",
         "",
     ]
+
+    for sec_title, sub_path in (
+        ("## 3. 다운로드된 arXiv 논문 PDF (`papers/pdfs/`)", pdfs_dir),
+        ("## 4. 핵심 문헌별 상세 한글 정리 노트 (`papers/notes/`)", notes_dir),
+        ("## 5. Chip Huyen 공식 GitHub · 블로그 아카이브 (`chip-huyen/`)", ref_dir / "chip-huyen"),
+        ("## 6. 엔지니어링 가이드 아카이브 (`guides/`)", ref_dir / "guides"),
+    ):
+        if sub_path.is_dir():
+            sub_files = sorted(p for p in sub_path.iterdir() if p.is_file() and not p.name.startswith("."))
+            if sub_files:
+                rm_lines.extend([sec_title, "", "| 파일 | 크기 | 바로가기 |", "| :--- | ---: | :--- |"])
+                for sf in sub_files:
+                    rm_lines.append(f"| `{sf.name}` | {format_size(sf.stat().st_size)} | [열기]({_to_file_uri(sf)}) |")
+                rm_lines.append("")
+
+    if bib_file.is_file():
+        rm_lines.extend([
+            "## 7. 인용 메타데이터",
+            "",
+            f"- 🧾 [`papers/BIBLIOGRAPHY.bib`]({_to_file_uri(bib_file)}) ({format_size(bib_file.stat().st_size)})",
+            "",
+        ])
+
     if custom_files:
         rm_lines.extend(["## 사용자 추가 레퍼런스", ""])
         for cf in custom_files:
@@ -3378,7 +3446,7 @@ def _clean_previous_managed_files(target_dir: Path, manifest_path: Path, clean_a
 
     if clean_all:
         for existing in target_dir.iterdir():
-            if existing.name in {".git", ".gitignore"}:
+            if existing.name in {".git", ".gitignore", "references"}:
                 continue
             if existing.is_file():
                 existing.unlink()
