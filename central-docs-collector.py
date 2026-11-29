@@ -6,7 +6,7 @@
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-11-06'
-# updated_date: '2026-11-06'
+# updated_date: '2026-11-29'
 # ---
 # [설계 메모]
 # 기존 배너 정보: File Name = central-docs-collector.py, Author = coralstay, Updated At = 2026-10-29.
@@ -134,6 +134,12 @@
 # │ DEFAULT_TARGET_DIR           │ Path                    │ 기본 중앙 수집 폴더 경로 (~/central-docs)      │
 # │ CLAUDE_HOME                  │ Path                    │ 글로벌 Claude 설정/로그 루트 (~/.claude)       │
 # │ GEMINI_HOME                  │ Path                    │ 글로벌 Gemini/Antigravity 루트 (~/.gemini)     │
+# │ CODEX_HOME                   │ Path                    │ 글로벌 Codex CLI 루트 (~/.codex)               │
+# │ CURSOR_HOME                  │ Path                    │ 글로벌 Cursor 루트 (~/.cursor)                 │
+# │ CURSOR_QUERY_RE              │ re.Pattern[str]         │ Cursor 로그의 <user_query> 본문 추출 정규식    │
+# │ CURSOR_TS_RE                 │ re.Pattern[str]         │ Cursor 로그의 <timestamp> 추출 정규식          │
+# │ DECISION_DIGEST_SUBCATS      │ set[str]                │ 결정사항 통합 뷰(DECISIONS_INDEX) 포함 세부분류│
+# │ LEGACY_PROJECT_ALIASES       │ dict[str, str]          │ 구 저장소명 -> 현 by-repo 저장소 경로 별칭 표  │
 # │ MAX_FLAT_FILENAME_BYTES      │ int                     │ 평탄화 파일명 최대 UTF-8 바이트 수 (240)       │
 # │ CATEGORY_META                │ dict[str, tuple]        │ 6대 수집 관점 코드 -> (표시 제목, 상세 설명)   │
 # │ PROMPT_EXACT_NAMES           │ set[str]                │ 프롬프트 명세서로 즉시 분류할 파일명 집합      │
@@ -173,8 +179,13 @@
 # │ classify_workspace_file(...) -> tuple|None  │ 워크스페이스 파일을 6대 관점(category, subcategory) 분류  │
 # │ scan_workspace(...) -> list                 │ 워크스페이스 전체 순회(노이즈 폴더 프루닝) 및 후보 반환   │
 # │ _scan_claude_global() -> list               │ ~/.claude 내 글로벌 지침·스탠드업·플랜·스킬·훅 스캔       │
-# │ _scan_antigravity_global() -> list          │ ~/.gemini 내 Antigravity 설정·히스토리·브레인 아티팩트 스캔│
-# │ scan_global_ai_dirs() -> list               │ _scan_claude_global() + _scan_antigravity_global() 통합   │
+# │ _scan_antigravity_global() -> list          │ ~/.gemini 내 설정·전역규칙·히스토리·브레인 아티팩트 스캔  │
+# │ _scan_codex_global() -> list                │ ~/.codex 내 세션 인덱스 및 커스텀 스킬 스캔               │
+# │ _scan_cursor_global() -> list               │ ~/.cursor 내 에이전트·스킬·프로젝트 규칙 스캔             │
+# │ scan_global_ai_dirs() -> list               │ Claude/Antigravity/Codex/Cursor 글로벌 디렉터리 통합 스캔 │
+# │ _read_sqlite_readonly(db_path, query)->list │ SQLite DB를 읽기 전용 URI 모드로 안전 조회                │
+# │ _extract_codex_text(content) -> str         │ Codex userMessage/response_item content에서 텍스트 추출   │
+# │ _normalize_cursor_project_slug(slug) -> str │ Cursor 프로젝트 폴더 슬러그를 ~/... 경로로 정규화         │
 # │ _parse_timestamp(raw_ts, mtime) -> tuple    │ ms/sec/ISO 타임스탬프를 ('YYYY-MM-DD HH:MM:SS', float)변환│
 # │ _normalize_project_label(raw_proj) -> str   │ 절대 경로의 홈 디렉터리(/Users/...)를 ~/ 로 축약          │
 # │ _extract_user_text_from_claude_message()    │ Claude user 이벤트에서 tool_result 제외한 순수 텍스트 추출│
@@ -184,8 +195,11 @@
 # │ _to_file_uri(path_or_str) -> str            │ 공백 등이 포함된 경로를 안전한 CommonMark file:// URI 변환│
 # │ _escape_md_table(text) -> str               │ 마크다운 테이블 셀 내부의 파이프(|) 및 개행 문자 이스케이프│
 # │ _wrap_markdown_code_block(text, lang)->list │ 본문 내 백틱 개수에 맞춰 외곽 코드블록 펜스 길이 동적 결정│
-# │ write_extracted_prompt_archives() -> list   │ 추출된 프롬프트로 3종 마크다운 아카이브 + 1종 JSONL 생성  │
-# │ generate_index_markdown(...) -> Path        │ 카테고리/프로젝트 통계 및 원본 링크가 담긴 INDEX.md 생성  │
+# │ write_codex_memories_goals_archive() ->list │ ~/.codex SQLite 메모리·목표 테이블을 마크다운으로 추출    │
+# │ write_extracted_prompt_archives() -> list   │ 추출된 프롬프트로 4종 마크다운 아카이브 + 1종 JSONL 생성  │
+# │ _resolve_repo_bucket(...) -> str            │ 수집 항목·프롬프트를 by-repo/<저장소> 표준 버킷으로 귀속  │
+# │ write_by_repo_structure_and_decisions_index │ 저장소별 by-repo/ 트리 및 DECISIONS_INDEX.md 생성         │
+# │ generate_index_markdown(...) -> Path        │ 카테고리/프로젝트/저장소 통계 및 링크가 담긴 INDEX.md 생성│
 # │ _validate_target_dir(ws_root, target_dir)   │ 타겟 폴더가 워크스페이스 내부/상위/홈인지 안전 검증       │
 # │ _clean_previous_managed_files(...)          │ 재수집 전 이전 MANIFEST 기준 파일 또는 고아 파일 정리     │
 # │ collect_all(...) -> tuple                   │ 스캔·복사·프롬프트 추출·인덱스 생성을 총괄하는 파이프라인 │
@@ -203,6 +217,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import unicodedata
@@ -221,6 +236,8 @@ DEFAULT_WORKSPACE_DIR: Path = Path.home() / "githubs"                  # 스캔�
 DEFAULT_TARGET_DIR: Path = DEFAULT_WORKSPACE_DIR.parent / "central-docs"  # 평탄 수집 대상 폴더 (~/central-docs)
 CLAUDE_HOME: Path = Path.home() / ".claude"                            # Claude Code 글로벌 홈 경로
 GEMINI_HOME: Path = Path.home() / ".gemini"                            # Gemini / Antigravity 글로벌 홈 경로
+CODEX_HOME: Path = Path.home() / ".codex"                              # Codex CLI 글로벌 홈 경로
+CURSOR_HOME: Path = Path.home() / ".cursor"                            # Cursor 글로벌 홈 경로
 MAX_FLAT_FILENAME_BYTES: int = 240                                     # macOS APFS 255B 제한 대응 안전 상한
 
 # 1-2. 6대 수집 관점(Category) 정의
@@ -380,6 +397,8 @@ SECRET_SUFFIXES: tuple[str, ...] = (
 
 # 1-6. 프롬프트 추출·경로 정규화·마크다운 렌더링용 패턴/필터 상수
 USER_REQUEST_RE: re.Pattern[str] = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
+CURSOR_QUERY_RE: re.Pattern[str] = re.compile(r"<user_query>\s*(.*?)\s*</user_query>", re.DOTALL)
+CURSOR_TS_RE: re.Pattern[str] = re.compile(r"<timestamp>\s*(.*?)\s*</timestamp>", re.DOTALL)
 UUID_DIR_RE: re.Pattern[str] = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 BACKTICK_RUN_RE: re.Pattern[str] = re.compile(r"`+")
 PURE_PASTED_PLACEHOLDER_RE: re.Pattern[str] = re.compile(r"^\[Pasted text #\d+ \+\d+ lines\]$")
@@ -412,7 +431,48 @@ INTERNAL_MESSAGE_PREFIXES: tuple[str, ...] = (
     "<cross-session-message",
     "<bash-stdout>",
     "<bash-stderr>",
+    "The following is the Codex agent history",
+    "<environment_context>",
+    "<permissions instructions>",
+    "<INSTRUCTIONS>",
+    "<collaboration_mode>",
+    "# AGENTS.md instructions for ",
 )
+
+# DECISIONS_INDEX.md 및 by-repo/<저장소>/decisions/에 모을 핵심 의사결정·규칙·메모리·플랜·마찰 세부분류
+DECISION_DIGEST_SUBCATS: set[str] = {
+    "backlog-decision",
+    "decision-index",
+    "architecture-decision",
+    "adr",
+    "lesson-learned",
+    "backlog-draft",
+    "claude-project-memory",
+    "claude-plan",
+    "antigravity-global-rule",
+    "agent-rule",
+    "cursor-project-rule",
+    "codex-memory-goal",
+    "dead-end-registry",
+    "bounty-board",
+    "dead-rules-audit",
+}
+
+# 과거 이름 변경된 구 저장소 경로 슬러그 -> 현재 by-repo/<저장소> 표준 경로 매핑
+LEGACY_PROJECT_ALIASES: dict[str, str] = {
+    "EasyEnv": "dev-tools/dev-toolchain",
+    "langtoolchain": "dev-tools/dev-toolchain",
+    "git-format": "coralstay-software-factory/coding-agent-git-commit-tool",
+    "git-trail": "coralstay-software-factory/coding-agent-git-commit-tool",
+    "claude-rails": "coralstay-software-factory/claude-code-agile-hooks",
+    "aws-launcher": "freeride/devOps-LifeCycle",
+    "gdrive-book-markdown-pipeline": "freeride/doctree",
+    "doctree": "freeride/doctree",
+    "react-next-spring-postgresql-terraform-aws": "toy-project/react-next-spring-postgresql-terraform-aws",
+    "simple-react-spring-web": "toy-project/react-next-spring-postgresql-terraform-aws",
+    "stoneCpp": "freeride/handcrafted-cpp",
+    "jls": "freeride/handcrafted-java",
+}
 
 
 # ==============================================================================
@@ -958,6 +1018,12 @@ def _scan_antigravity_global() -> list[tuple[Path, str, str, str, str, str]]:
             if p.is_file() and not is_secret_or_blocked(p) and p.stat().st_size > 0:
                 rel = _nfc(p.relative_to(GEMINI_HOME).as_posix())
                 results.append((p, "agent", "antigravity-config", "global-antigravity", "global-antigravity", f"~/.gemini/{rel}"))
+        rules_dir = cfg_dir / "rules"
+        if rules_dir.is_dir():
+            for p in sorted(rules_dir.rglob("*")):
+                if p.is_file() and not is_secret_or_blocked(p) and p.suffix.lower() in ALLOWED_SKILL_HOOK_EXTS and p.stat().st_size > 0:
+                    rel = _nfc(p.relative_to(GEMINI_HOME).as_posix())
+                    results.append((p, "agent", "antigravity-global-rule", "global-antigravity", "global-antigravity", f"~/.gemini/{rel}"))
 
     for agy_name in ("antigravity", "antigravity-cli"):
         agy_dir = GEMINI_HOME / agy_name
@@ -1008,14 +1074,80 @@ def _scan_antigravity_global() -> list[tuple[Path, str, str, str, str, str]]:
     return results
 
 
+def _scan_codex_global() -> list[tuple[Path, str, str, str, str, str]]:
+    """
+    역할:
+        `~/.codex` 경로에서 세션 인덱스(`session_index.jsonl`)와 커스텀 스킬(`skills/**`)을 스캔합니다.
+    반환값:
+        list[tuple[Path, str, str, str, str, str]]: 스캔된 글로벌 Codex 자산 튜플 리스트
+    """
+    results: list[tuple[Path, str, str, str, str, str]] = []
+    if not CODEX_HOME.exists():
+        return results
+
+    sess_idx = CODEX_HOME / "session_index.jsonl"
+    if sess_idx.is_file() and not is_secret_or_blocked(sess_idx) and sess_idx.stat().st_size > 0:
+        results.append((sess_idx, "prompt", "codex-session-index", "global-codex", "global-codex", "~/.codex/session_index.jsonl"))
+
+    skills_dir = CODEX_HOME / "skills"
+    if skills_dir.is_dir():
+        for p in sorted(skills_dir.rglob("*")):
+            if not p.is_file() or is_secret_or_blocked(p) or should_skip_path(p, skills_dir):
+                continue
+            if p.suffix.lower() in ALLOWED_SKILL_HOOK_EXTS and p.stat().st_size > 0:
+                rel = _nfc(p.relative_to(CODEX_HOME).as_posix())
+                results.append((p, "skill", "global-codex-skill", "global-codex", "global-codex", f"~/.codex/{rel}"))
+
+    return results
+
+
+def _scan_cursor_global() -> list[tuple[Path, str, str, str, str, str]]:
+    """
+    역할:
+        `~/.cursor` 경로에서 에이전트 정의(`agents/`), 스킬 문서(`skills-cursor/*/SKILL.md`),
+        프로젝트 규칙(`projects/*/rules/`)을 스캔합니다. (`node_modules`, `sdk/*.d.ts` 등 노이즈 제외)
+    반환값:
+        list[tuple[Path, str, str, str, str, str]]: 스캔된 글로벌 Cursor 자산 튜플 리스트
+    """
+    results: list[tuple[Path, str, str, str, str, str]] = []
+    if not CURSOR_HOME.exists():
+        return results
+
+    agents_dir = CURSOR_HOME / "agents"
+    if agents_dir.is_dir():
+        for p in sorted(agents_dir.rglob("*")):
+            if p.is_file() and not is_secret_or_blocked(p) and p.suffix.lower() in ALLOWED_SKILL_HOOK_EXTS and p.stat().st_size > 0:
+                rel = _nfc(p.relative_to(CURSOR_HOME).as_posix())
+                results.append((p, "agent", "global-cursor-agent", "global-cursor", "global-cursor", f"~/.cursor/{rel}"))
+
+    skills_dir = CURSOR_HOME / "skills-cursor"
+    if skills_dir.is_dir():
+        for p in sorted(skills_dir.glob("*/SKILL.md")):
+            if p.is_file() and not is_secret_or_blocked(p) and p.stat().st_size > 0:
+                rel = _nfc(p.relative_to(CURSOR_HOME).as_posix())
+                results.append((p, "skill", "global-cursor-skill", "global-cursor", "global-cursor", f"~/.cursor/{rel}"))
+
+    projects_dir = CURSOR_HOME / "projects"
+    if projects_dir.is_dir():
+        for rules_dir in sorted(projects_dir.glob("*/rules")):
+            if not rules_dir.is_dir():
+                continue
+            for p in sorted(rules_dir.rglob("*")):
+                if p.is_file() and not is_secret_or_blocked(p) and p.suffix.lower() in ALLOWED_SKILL_HOOK_EXTS and p.stat().st_size > 0:
+                    rel = _nfc(p.relative_to(CURSOR_HOME).as_posix())
+                    results.append((p, "agent", "cursor-project-rule", "global-cursor", "global-cursor", f"~/.cursor/{rel}"))
+
+    return results
+
+
 def scan_global_ai_dirs() -> list[tuple[Path, str, str, str, str, str]]:
     """
     역할:
-        글로벌 AI 디렉터리(`~/.claude` 및 `~/.gemini`) 전체를 통합 스캔합니다.
+        글로벌 AI 디렉터리(`~/.claude`, `~/.gemini`, `~/.codex`, `~/.cursor`) 전체를 통합 스캔합니다.
     반환값:
         list[tuple[Path, str, str, str, str, str]]: 글로벌 AI 수집 후보 리스트
     """
-    return _scan_claude_global() + _scan_antigravity_global()
+    return _scan_claude_global() + _scan_antigravity_global() + _scan_codex_global() + _scan_cursor_global()
 
 
 # ==============================================================================
@@ -1100,6 +1232,59 @@ def _extract_user_text_from_claude_message(msg: object) -> str:
         ]
         return "\n".join(t for t in texts if t).strip()
     return ""
+
+
+def _read_sqlite_readonly(db_path: Path, query: str) -> list[tuple]:
+    """
+    역할:
+        SQLite 데이터베이스를 읽기 전용 URI 모드(`mode=ro`)로 안전하게 열어 쿼리 결과를 반환합니다.
+        파일이 없거나 테이블 스키마가 다르거나 손상된 경우 예외를 삼키고 빈 리스트를 반환합니다.
+    """
+    if not db_path.is_file():
+        return []
+    for uri_suffix in ("mode=ro&immutable=1", "mode=ro"):
+        con = None
+        try:
+            con = sqlite3.connect(f"file:{db_path}?{uri_suffix}", uri=True)
+            return con.execute(query).fetchall()
+        except Exception:
+            continue
+        finally:
+            if con is not None:
+                con.close()
+    return []
+
+
+def _extract_codex_text(content: object) -> str:
+    """
+    역할:
+        Codex `userMessage` 또는 rollout `response_item`의 `content` 필드에서 순수 텍스트 블록만 추출합니다.
+    """
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts: list[str] = []
+        for block in content:
+            if isinstance(block, dict) and block.get("type") in {"text", "input_text"}:
+                txt = str(block.get("text") or "").strip()
+                if txt:
+                    parts.append(txt)
+        return "\n".join(parts).strip()
+    return ""
+
+
+def _normalize_cursor_project_slug(slug: str) -> str:
+    """
+    역할:
+        `~/.cursor/projects/<slug>`의 하이픈 인코딩 디렉터리명을 사람이 읽기 쉬운 `~/...` 경로로 정리합니다.
+    """
+    home_parts = [p for p in Path.home().parts if p != "/"]
+    home_prefix = "-".join(home_parts).replace("_", "-") + "-"
+    norm_slug = _nfc(slug).replace("_", "-")
+    if norm_slug.startswith(home_prefix):
+        rest = _nfc(slug)[len(home_prefix):]
+        return f"~/{rest}" if rest else "~"
+    return f"~/.cursor/projects/{_nfc(slug)}"
 
 
 def extract_all_prompt_records() -> list[PromptRecord]:
@@ -1333,6 +1518,97 @@ def extract_all_prompt_records() -> list[PromptRecord]:
                         except Exception:
                             continue
 
+    # 5) Codex CLI (state_5.sqlite + thread_history_1.sqlite + sessions/**/*.jsonl)  # ---- 15
+    if CODEX_HOME.exists():
+        codex_cwd_map: dict[str, str] = {}
+        state_db = CODEX_HOME / "state_5.sqlite"
+        for tid, cwd in _read_sqlite_readonly(state_db, "SELECT id, cwd FROM threads"):
+            if tid and cwd:
+                codex_cwd_map[str(tid)] = str(cwd)
+
+        hist_db = CODEX_HOME / "thread_history_1.sqlite"
+        if hist_db.is_file():
+            mtime = hist_db.stat().st_mtime
+            for tid, created_ms, item_json in _read_sqlite_readonly(
+                hist_db,
+                "SELECT thread_id, created_at_ms, item_json FROM thread_items WHERE item_type = 'userMessage'",
+            ):
+                try:
+                    payload = json.loads(str(item_json))
+                    text = _extract_codex_text(payload.get("content"))
+                    if not text:
+                        continue
+                    ts_iso, sort_ts = _parse_timestamp(created_ms, mtime)
+                    add_record(
+                        ts_iso, sort_ts, "Codex", "codex-sqlite",
+                        codex_cwd_map.get(str(tid), "global-codex"),
+                        str(tid or "-"), str(hist_db), text,
+                    )
+                except Exception:
+                    continue
+
+        codex_sessions_dir = CODEX_HOME / "sessions"
+        if codex_sessions_dir.is_dir():
+            for jf in sorted(codex_sessions_dir.rglob("*.jsonl")):
+                if not jf.is_file():
+                    continue
+                mtime = jf.stat().st_mtime
+                sess_id = jf.stem
+                sess_cwd = "global-codex"
+                with jf.open("r", encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        try:
+                            obj = json.loads(line)
+                            etype = obj.get("type")
+                            payload = obj.get("payload")
+                            if etype == "session_meta" and isinstance(payload, dict):
+                                if payload.get("id"):
+                                    sess_id = str(payload["id"])
+                                if payload.get("cwd"):
+                                    sess_cwd = str(payload["cwd"])
+                                elif sess_id in codex_cwd_map:
+                                    sess_cwd = codex_cwd_map[sess_id]
+                            elif etype == "response_item" and isinstance(payload, dict):
+                                if payload.get("type") == "message" and payload.get("role") == "user":
+                                    text = _extract_codex_text(payload.get("content"))
+                                    if not text:
+                                        continue
+                                    ts_iso, sort_ts = _parse_timestamp(obj.get("timestamp"), mtime)
+                                    add_record(
+                                        ts_iso, sort_ts, "Codex", "codex-session",
+                                        sess_cwd, sess_id, str(jf), text,
+                                    )
+                        except Exception:
+                            continue
+
+    # 6) Cursor (~/.cursor/projects/*/agent-transcripts/**/*.jsonl)
+    cursor_projects_dir = CURSOR_HOME / "projects"
+    if cursor_projects_dir.is_dir():
+        for jf in sorted(cursor_projects_dir.rglob("agent-transcripts/**/*.jsonl")):
+            if not jf.is_file():
+                continue
+            mtime = jf.stat().st_mtime
+            rel_parts = jf.relative_to(cursor_projects_dir).parts
+            proj_label = _normalize_cursor_project_slug(rel_parts[0]) if rel_parts else "global-cursor"
+            with jf.open("r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    try:
+                        obj = json.loads(line)
+                        if obj.get("role") != "user":
+                            continue
+                        raw_text = _extract_user_text_from_claude_message(obj.get("message"))
+                        if not raw_text:
+                            continue
+                        m_q = CURSOR_QUERY_RE.search(raw_text)
+                        text = m_q.group(1).strip() if m_q else raw_text.strip()
+                        ts_iso, sort_ts = _parse_timestamp(obj.get("timestamp"), mtime)
+                        add_record(
+                            ts_iso, sort_ts, "Cursor", "cursor-transcript",
+                            proj_label, jf.stem, str(jf), text,
+                        )
+                    except Exception:
+                        continue
+
     records.sort(key=lambda r: (r.sort_ts, r.tool, r.session_id))
     return records
 
@@ -1416,6 +1692,77 @@ def _wrap_markdown_code_block(text: str, lang: str = "text") -> list[str]:
     return [f"{fence}{lang}", text, fence]
 
 
+def write_codex_memories_goals_archive(target_dir: Path) -> list[CollectedItem]:
+    """
+    역할:
+        `~/.codex/memories_1.sqlite`(`stage1_outputs`)와 `~/.codex/goals_1.sqlite`(`thread_goals`)의
+        레코드를 읽기 전용으로 추출해 `decision__EXTRACTED__CODEX_MEMORIES_GOALS.md` 아카이브를 생성합니다.
+    """
+    if not CODEX_HOME.exists():
+        return []
+
+    mem_rows = _read_sqlite_readonly(
+        CODEX_HOME / "memories_1.sqlite",
+        "SELECT thread_id, raw_memory, rollout_summary, generated_at FROM stage1_outputs ORDER BY generated_at DESC",
+    )
+    goal_rows = _read_sqlite_readonly(
+        CODEX_HOME / "goals_1.sqlite",
+        "SELECT thread_id, goal_id, objective, status FROM thread_goals",
+    )
+
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    out_path = target_dir / "decision__EXTRACTED__CODEX_MEMORIES_GOALS.md"
+    lines: list[str] = [
+        "# 🧠 Codex 메모리 및 목표 아카이브 (`~/.codex/*.sqlite`)",
+        "",
+        f"- **추출 일시**: `{now_str}`",
+        f"- **메모리 (`memories_1.sqlite`)**: **{len(mem_rows)}건**",
+        f"- **목표 (`goals_1.sqlite`)**: **{len(goal_rows)}건**",
+        "",
+        "## 1. Codex 메모리 (`stage1_outputs`)",
+        "",
+    ]
+    if not mem_rows:
+        lines.append("- _기록된 Codex 메모리가 아직 없습니다._")
+    else:
+        for tid, raw_mem, summary, gen_at in mem_rows:
+            ts_iso, _ = _parse_timestamp(gen_at, 0.0)
+            lines.extend([
+                f"### Thread `{tid}` (`{ts_iso}`)",
+                "",
+                f"- **요약**: {summary}",
+                "",
+                *_wrap_markdown_code_block(str(raw_mem), "text"),
+                "",
+            ])
+
+    lines.extend(["", "## 2. Codex 목표 (`thread_goals`)", ""])
+    if not goal_rows:
+        lines.append("- _기록된 Codex 목표가 아직 없습니다._")
+    else:
+        lines.extend(["| Thread ID | Goal ID | 상태 | 목표 |", "| :--- | :--- | :--- | :--- |"])
+        for tid, gid, obj_txt, status in goal_rows:
+            lines.append(f"| `{tid}` | `{gid}` | `{status}` | {_escape_md_table(str(obj_txt))} |")
+
+    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    stat = out_path.stat()
+    return [
+        CollectedItem(
+            category="decision",
+            subcategory="codex-memory-goal",
+            project="global-codex",
+            origin_scope="global-codex",
+            source_path=str(CODEX_HOME),
+            display_rel_path="~/.codex/{memories_1,goals_1}.sqlite",
+            flat_filename=out_path.name,
+            extension=".md",
+            size_bytes=stat.st_size,
+            modified_at=datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M"),
+            sha256=compute_sha256(out_path),
+        )
+    ]
+
+
 def write_extracted_prompt_archives(target_dir: Path, records: list[PromptRecord]) -> list[CollectedItem]:
     """
     역할:
@@ -1431,16 +1778,22 @@ def write_extracted_prompt_archives(target_dir: Path, records: list[PromptRecord
     created_files: list[tuple[Path, str, str]] = []
 
     claude_records = [r for r in records if r.tool == "Claude Code"]
-    agy_records = [r for r in records if r.tool != "Claude Code"]
+    agy_records = [r for r in records if r.tool.startswith("Antigravity")]
+    codex_records = [r for r in records if r.tool == "Codex"]
+    cursor_records = [r for r in records if r.tool == "Cursor"]
 
     # 1) 전체 시계열 통합 마크다운
     timeline_path = target_dir / "prompt__EXTRACTED__ALL_PROMPTS_TIMELINE.md"
     t_lines: list[str] = [
-        "# 💬 전체 AI 프롬프트 통합 시계열 아카이브 (Claude · Antigravity · Gemini)",
+        "# 💬 전체 AI 프롬프트 통합 시계열 아카이브 (Claude · Antigravity · Codex · Cursor)",
         "",
         f"- **추출 일시**: `{now_str}`",
-        f"- **총 고유 프롬프트 수**: **{len(records):,}건** (Claude Code: {len(claude_records):,}건 / Antigravity & Gemini: {len(agy_records):,}건)",
-        "- **추출 출처**: `~/.claude/history.jsonl`, `~/.claude/projects/**/*.jsonl`, `~/.claude/hooks-logs/sessions/*.jsonl`, `~/.gemini/antigravity*/history.jsonl`, `~/.gemini/antigravity*/brain/**/transcript*.jsonl`",
+        (
+            f"- **총 고유 프롬프트 수**: **{len(records):,}건** "
+            f"(Claude Code: {len(claude_records):,}건 / Antigravity: {len(agy_records):,}건 / "
+            f"Codex: {len(codex_records):,}건 / Cursor: {len(cursor_records):,}건)"
+        ),
+        "- **추출 출처**: `~/.claude/**`, `~/.gemini/antigravity*/**`, `~/.codex/{thread_history_1.sqlite,sessions/**}`, `~/.cursor/projects/*/agent-transcripts/**`",
         "",
         "---",
         "",
@@ -1529,12 +1882,37 @@ def write_extracted_prompt_archives(target_dir: Path, records: list[PromptRecord
     agy_md_path.write_text("\n".join(a_lines), encoding="utf-8")
     created_files.append((agy_md_path, "extracted-antigravity-prompts", "~/.gemini/antigravity*/history.jsonl + brain/**/transcript.jsonl"))
 
+    # 3-b) Codex & Cursor 프롬프트 아카이브
+    cc_records = codex_records + cursor_records
+    cc_md_path = target_dir / "prompt__EXTRACTED__CODEX_CURSOR_PROMPTS.md"
+    cc_lines: list[str] = [
+        "# 🧭 Codex & Cursor 프롬프트 아카이브",
+        "",
+        f"- **추출 일시**: `{now_str}`",
+        f"- **총 프롬프트 수**: **{len(cc_records):,}건** (Codex: {len(codex_records):,}건 / Cursor: {len(cursor_records):,}건)",
+        "",
+        "---",
+        "",
+    ]
+    if not cc_records:
+        cc_lines.append("- _수집된 Codex/Cursor 프롬프트가 없습니다._")
+    else:
+        for i, rec in enumerate(cc_records, start=1):
+            cc_lines.extend([
+                f"#### [{i}] `{rec.timestamp_iso}` · **{rec.tool}** (`{rec.project}` · 세션: `{rec.session_id[:12]}` · [원본]({_to_file_uri(rec.source_path)}))",
+                "",
+                *_wrap_markdown_code_block(rec.prompt_text, "text"),
+                "",
+            ])
+    cc_md_path.write_text("\n".join(cc_lines), encoding="utf-8")
+    created_files.append((cc_md_path, "extracted-codex-cursor-prompts", "~/.codex + ~/.cursor (프롬프트 아카이브)"))
+
     # 4) 정규화된 JSONL 통합 데이터셋
     dataset_path = target_dir / "prompt__EXTRACTED__ALL_PROMPTS_DATASET.jsonl"
     with dataset_path.open("w", encoding="utf-8") as f:
         for rec in records:
             f.write(json.dumps(asdict(rec), ensure_ascii=False) + "\n")
-    created_files.append((dataset_path, "extracted-prompts-dataset", "~/.claude + ~/.gemini (JSONL 통합 데이터셋)"))
+    created_files.append((dataset_path, "extracted-prompts-dataset", "~/.claude + ~/.gemini + ~/.codex + ~/.cursor (JSONL 통합 데이터셋)"))
 
     items: list[CollectedItem] = []
     for fpath, subcat, disp_rel in created_files:
@@ -1555,6 +1933,229 @@ def write_extracted_prompt_archives(target_dir: Path, records: list[PromptRecord
             )
         )
     return items
+
+
+def _resolve_repo_bucket(project: str, display_rel_path: str, known_repos: set[str]) -> str:
+    """
+    역할:
+        수집 항목(`CollectedItem`) 또는 프롬프트(`PromptRecord`)의 프로젝트/경로 문자열을
+        `by-repo/<저장소>` 하위의 표준 저장소 버킷 경로로 정규화·귀속합니다.
+    """
+    norm_proj = _nfc(project).strip()
+    if norm_proj in known_repos:
+        return norm_proj
+
+    # ~/githubs/... 또는 ~/github-gardenning 형태 처리
+    for prefix in ("~/githubs/", "/Users/" + Path.home().name + "/githubs/"):
+        if norm_proj.startswith(prefix):
+            sub = norm_proj[len(prefix):].strip("/")
+            parts = [p for p in sub.split("/") if p]
+            if len(parts) >= 3 and parts[0] == "coralstay-software-factory" and parts[1] == "components":
+                cand = f"{parts[0]}/{parts[2]}"
+                if cand in known_repos:
+                    return cand
+            for depth in range(min(3, len(parts)), 0, -1):
+                cand = "/".join(parts[:depth])
+                if cand in known_repos:
+                    return cand
+            if parts and parts[0] in LEGACY_PROJECT_ALIASES:
+                return LEGACY_PROJECT_ALIASES[parts[0]]
+
+    if norm_proj == "~/github-gardenning" or norm_proj.startswith("~/github-gardenning/"):
+        return "github-gardenning"
+
+    # Claude 프로젝트 메모리 (~/.claude/projects/<encoded-dir>/memory/...) 귀속
+    rel_norm = _nfc(display_rel_path)
+    if "/projects/" in rel_norm and "/memory/" in rel_norm:
+        seg = rel_norm.split("/projects/", 1)[1].split("/memory/", 1)[0]
+        # known_repos를 긴 경로 우선으로 대조 (하이픈 치환 비교)
+        seg_l = seg.lower()
+        for repo in sorted(known_repos, key=len, reverse=True):
+            repo_token = repo.replace("/", "-").replace("_", "-").lower()
+            comp_token = repo.replace("/", "-components-").replace("_", "-").lower()
+            if seg_l.endswith("-" + repo_token) or seg_l.endswith("-" + comp_token) or seg_l == repo_token:
+                return repo
+        for alias, target_repo in sorted(LEGACY_PROJECT_ALIASES.items(), key=lambda kv: len(kv[0]), reverse=True):
+            alias_tok = alias.replace("_", "-").lower()
+            if seg_l.endswith("-" + alias_tok) or seg_l == alias_tok:
+                return target_repo
+
+    # 직접 별칭 일치 (예: ~/EasyEnv, ~/langtoolchain)
+    tail = norm_proj.rstrip("/").rsplit("/", 1)[-1]
+    if tail in LEGACY_PROJECT_ALIASES:
+        return LEGACY_PROJECT_ALIASES[tail]
+
+    return "_global"
+
+
+def write_by_repo_structure_and_decisions_index(  # ---- 16
+    target_dir: Path,
+    workspace_root: Path,
+    items: list[CollectedItem],
+    prompt_records: list[PromptRecord],
+) -> tuple[Path, Path]:
+    """
+    역할:
+        수집된 모든 문서·결정사항·프롬프트를 저장소별 디렉터리(`by-repo/<저장소>/{decisions,tasks,prompts,agent,skill,design,ops-sec}`)로
+        분류 배치하고, 저장소별 요약(`REPO_SUMMARY.md`)·저장소별 프롬프트(`prompts/PROMPTS.md`) 및
+        최상위 결정사항 통합 목차(`DECISIONS_INDEX.md`)를 생성합니다.
+    """
+    by_repo_dir = target_dir / "by-repo"
+    by_repo_dir.mkdir(parents=True, exist_ok=True)
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    known_repos = {
+        it.project
+        for it in items
+        if it.origin_scope == "workspace" and it.project and not it.project.startswith("global-")
+    }
+
+    repo_items: dict[str, list[tuple[CollectedItem, str, Path]]] = {}
+    for it in items:
+        if it.origin_scope == "extracted-prompts":
+            continue
+        bucket = _resolve_repo_bucket(it.project, it.display_rel_path, known_repos)
+        if it.subcategory in DECISION_DIGEST_SUBCATS:
+            folder_kind = "decisions"
+        elif it.category == "decision":
+            folder_kind = "tasks"
+        else:
+            folder_kind = it.category
+
+        dest_dir = by_repo_dir / bucket / folder_kind
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        src_copy = target_dir / it.flat_filename
+        dest_file = dest_dir / it.flat_filename
+        if src_copy.is_file():
+            shutil.copy2(src_copy, dest_file)
+        repo_items.setdefault(bucket, []).append((it, folder_kind, dest_file))
+
+    repo_prompts: dict[str, list[PromptRecord]] = {}
+    for rec in prompt_records:
+        bucket = _resolve_repo_bucket(rec.project, rec.source_path, known_repos)
+        repo_prompts.setdefault(bucket, []).append(rec)
+
+    all_buckets = sorted(
+        set(repo_items.keys()) | set(repo_prompts.keys()),
+        key=lambda b: ("" if b == "_global" else b),
+    )
+
+    # 저장소별 prompts/PROMPTS.md 및 REPO_SUMMARY.md 작성
+    for bucket in all_buckets:
+        b_dir = by_repo_dir / bucket
+        b_dir.mkdir(parents=True, exist_ok=True)
+        b_entries = repo_items.get(bucket, [])
+        b_prompts = repo_prompts.get(bucket, [])
+
+        prompts_md_path: Path | None = None
+        if b_prompts:
+            p_dir = b_dir / "prompts"
+            p_dir.mkdir(parents=True, exist_ok=True)
+            prompts_md_path = p_dir / "PROMPTS.md"
+            plines = [
+                f"# 💬 `{bucket}` 프롬프트 아카이브",
+                "",
+                f"- **추출 일시**: `{now_str}`",
+                f"- **총 프롬프트 수**: **{len(b_prompts):,}건**",
+                "",
+                "---",
+                "",
+            ]
+            for idx, rec in enumerate(b_prompts, start=1):
+                plines.extend([
+                    f"### [{idx}] `{rec.timestamp_iso}` · **{rec.tool}** (`{rec.channel}` · 세션: `{rec.session_id[:12]}`)",
+                    f"- **원본**: [`{Path(rec.source_path).name}`]({_to_file_uri(rec.source_path)}) (`{rec.project}`)",
+                    "",
+                    *_wrap_markdown_code_block(rec.prompt_text, "text"),
+                    "",
+                ])
+            prompts_md_path.write_text("\n".join(plines), encoding="utf-8")
+
+        dec_entries = [e for e in b_entries if e[1] == "decisions"]
+        task_entries = [e for e in b_entries if e[1] == "tasks"]
+        other_entries = [e for e in b_entries if e[1] not in {"decisions", "tasks"}]
+
+        slines = [
+            f"# 📂 `{bucket}` 결정사항 · 프롬프트 · 문서 요약",
+            "",
+            f"- **갱신 일시**: `{now_str}`",
+            f"- **핵심 결정·메모리·규칙·초안 (`decisions/`)**: **{len(dec_entries)}개**",
+            f"- **추출된 프롬프트 (`prompts/PROMPTS.md`)**: **{len(b_prompts):,}건**",
+            f"- **백로그 태스크 (`tasks/`)**: **{len(task_entries)}개** | **기타 문서 (`agent/skill/design/ops-sec`)**: **{len(other_entries)}개**",
+            "",
+        ]
+        if prompts_md_path is not None:
+            slines.append(f"- 💬 **[이 저장소 프롬프트 전체 보기 (`prompts/PROMPTS.md`)](./prompts/PROMPTS.md)**")
+            slines.append("")
+
+        slines.extend(["## 🧭 핵심 결정 · 메모리 · 규칙 · 초안 (`decisions/`)", ""])
+        if not dec_entries:
+            slines.append("- _핵심 결정 문서가 없습니다._")
+        else:
+            slines.extend([
+                "| 분류 | 원본 경로 | 로컬 사본 (`decisions/`) | 수정일 |",
+                "| :--- | :--- | :--- | :--- |",
+            ])
+            for it, _, dpath in sorted(dec_entries, key=lambda x: (x[0].subcategory, x[0].display_rel_path)):
+                slines.append(
+                    f"| `{it.subcategory}` | [`{_escape_md_table(it.display_rel_path)}`]({_to_file_uri(it.source_path)}) | "
+                    f"[`{_escape_md_table(dpath.name)}`]({_to_file_uri(dpath)}) | {it.modified_at} |"
+                )
+        (b_dir / "REPO_SUMMARY.md").write_text("\n".join(slines) + "\n", encoding="utf-8")
+
+    # 최상위 DECISIONS_INDEX.md 작성
+    dec_index_path = target_dir / "DECISIONS_INDEX.md"
+    total_dec_docs = sum(1 for b in all_buckets for e in repo_items.get(b, []) if e[1] == "decisions")
+    dlines: list[str] = [
+        "# 🧭 저장소별 결정사항 & 프롬프트 통합 인덱스 (`DECISIONS_INDEX`)",
+        "",
+        f"- **최종 갱신**: `{now_str}`",
+        f"- **스캔 워크스페이스**: `{workspace_root}`",
+        f"- **저장소별 정리 디렉터리**: [`by-repo/`]({_to_file_uri(by_repo_dir)}) (**{len(all_buckets)}개** 버킷)",
+        f"- **핵심 결정·메모리·플랜·마찰·규칙 총계**: **{total_dec_docs:,}개** | **총 프롬프트**: **{len(prompt_records):,}건**",
+        "",
+        "## 📦 1. 저장소별 결정사항 · 프롬프트 요약표",
+        "",
+        "| 저장소 (`by-repo/`) | ADR · 설계결정 | 메모리 · 플랜 · 전역규칙 | 초안 · 마찰 | 프롬프트 | 바로가기 |",
+        "| :--- | ---: | ---: | ---: | ---: | :--- |",
+    ]
+    adr_subcats = {"backlog-decision", "decision-index", "architecture-decision", "adr", "lesson-learned"}
+    mem_subcats = {"claude-project-memory", "claude-plan", "antigravity-global-rule", "agent-rule", "cursor-project-rule", "codex-memory-goal"}
+    draft_subcats = {"backlog-draft", "dead-end-registry", "bounty-board", "dead-rules-audit"}
+
+    for bucket in all_buckets:
+        decs = [e for e in repo_items.get(bucket, []) if e[1] == "decisions"]
+        adr_c = sum(1 for it, _, _ in decs if it.subcategory in adr_subcats)
+        mem_c = sum(1 for it, _, _ in decs if it.subcategory in mem_subcats)
+        dft_c = sum(1 for it, _, _ in decs if it.subcategory in draft_subcats)
+        prm_c = len(repo_prompts.get(bucket, []))
+        summary_uri = _to_file_uri(by_repo_dir / bucket / "REPO_SUMMARY.md")
+        dir_uri = _to_file_uri(by_repo_dir / bucket)
+        links = f"[요약]({summary_uri}) · [폴더]({dir_uri})"
+        if prm_c > 0:
+            links += f" · [프롬프트]({_to_file_uri(by_repo_dir / bucket / 'prompts' / 'PROMPTS.md')})"
+        dlines.append(f"| **`{_escape_md_table(bucket)}`** | {adr_c} | {mem_c} | {dft_c} | {prm_c:,} | {links} |")
+
+    dlines.extend(["", "---", "", "## 🗂️ 2. 저장소별 결정사항 상세 목록", ""])
+    for bucket in all_buckets:
+        decs = [e for e in repo_items.get(bucket, []) if e[1] == "decisions"]
+        if not decs:
+            continue
+        dlines.extend([
+            f"### 📂 `{bucket}` ({len(decs)}건)",
+            "",
+            "| 분류 | 원본 경로 | `by-repo` 사본 | 수정일 |",
+            "| :--- | :--- | :--- | :--- |",
+        ])
+        for it, _, dpath in sorted(decs, key=lambda x: (x[0].subcategory, x[0].display_rel_path)):
+            dlines.append(
+                f"| `{it.subcategory}` | [`{_escape_md_table(it.display_rel_path)}`]({_to_file_uri(it.source_path)}) | "
+                f"[`{_escape_md_table(dpath.name)}`]({_to_file_uri(dpath)}) | {it.modified_at} |"
+            )
+        dlines.append("")
+
+    dec_index_path.write_text("\n".join(dlines), encoding="utf-8")
+    return by_repo_dir, dec_index_path
 
 
 def generate_index_markdown(
@@ -1581,7 +2182,7 @@ def generate_index_markdown(
     index_path = target_dir / "INDEX.md"
     md_total = sum(1 for i in items if i.extension == ".md")
     non_md_total = len(items) - md_total
-    global_desc = "`~/.claude`, `~/.gemini/antigravity*`" if include_global else "제외됨 (`--no-global`)"
+    global_desc = "`~/.claude`, `~/.gemini`, `~/.codex`, `~/.cursor`" if include_global else "제외됨 (`--no-global`)"
 
     lines: list[str] = [
         "# 🗂️ 소프트웨어 엔지니어링 & AI 에이전트 중앙 지식/결정/프롬프트 저장소",
@@ -1595,6 +2196,14 @@ def generate_index_markdown(
         "",
     ]
 
+    lines.extend([
+        "## 🧭 저장소별 디렉터리 & 결정사항 바로가기",
+        "",
+        f"- 📑 **[저장소별 결정사항 통합 인덱스 (`DECISIONS_INDEX.md`)]({_to_file_uri(target_dir / 'DECISIONS_INDEX.md')})**",
+        f"- 📂 **[저장소별 분류 폴더 (`by-repo/`)]({_to_file_uri(target_dir / 'by-repo')})** — 저장소마다 `decisions/`, `prompts/PROMPTS.md`, `tasks/`, `design/` 등으로 정리",
+        "",
+    ])
+
     if include_global:
         lines.extend([
             "## ⚡ 프롬프트 통합 아카이브 바로가기",
@@ -1602,6 +2211,8 @@ def generate_index_markdown(
             f"- 🕒 **[전체 AI 프롬프트 시계열 통합본 열기]({_to_file_uri(target_dir / 'prompt__EXTRACTED__ALL_PROMPTS_TIMELINE.md')})**",
             f"- 🤖 **[Claude Code 프로젝트별 프롬프트 모음 열기]({_to_file_uri(target_dir / 'prompt__EXTRACTED__CLAUDE_PROMPTS_BY_PROJECT.md')})**",
             f"- 🚀 **[Antigravity & Gemini 세션별 프롬프트 모음 열기]({_to_file_uri(target_dir / 'prompt__EXTRACTED__ANTIGRAVITY_GEMINI_PROMPTS.md')})**",
+            f"- 🧭 **[Codex & Cursor 프롬프트 모음 열기]({_to_file_uri(target_dir / 'prompt__EXTRACTED__CODEX_CURSOR_PROMPTS.md')})**",
+            f"- 🧠 **[Codex 메모리·목표 아카이브 열기]({_to_file_uri(target_dir / 'decision__EXTRACTED__CODEX_MEMORIES_GOALS.md')})**",
             f"- 🧾 **[프롬프트 정규화 데이터셋 (JSONL)]({_to_file_uri(target_dir / 'prompt__EXTRACTED__ALL_PROMPTS_DATASET.jsonl')})**",
             "",
         ])
@@ -1720,10 +2331,19 @@ def _clean_previous_managed_files(target_dir: Path, manifest_path: Path, clean_a
     반환값:
         None
     """
+    by_repo_dir = target_dir / "by-repo"
+    if by_repo_dir.is_dir():
+        shutil.rmtree(by_repo_dir)
+    dec_index_file = target_dir / "DECISIONS_INDEX.md"
+    if dec_index_file.is_file():
+        dec_index_file.unlink()
+
     if clean_all:
         for existing in target_dir.iterdir():
             if existing.is_file():
                 existing.unlink()
+            elif existing.is_dir():
+                shutil.rmtree(existing)
         return
 
     if manifest_path.is_file():
@@ -1821,15 +2441,19 @@ def collect_all(  # ---- 12
             )
         )
 
-    # 글로벌 프롬프트 전수 추출 및 아카이브 생성
+    # 글로벌 프롬프트 전수 추출 및 Codex 메모리/목표 아카이브 생성
     prompt_records: list[PromptRecord] = []
     if include_global:
+        collected_items.extend(write_codex_memories_goals_archive(target_dir))
         prompt_records = extract_all_prompt_records()
         collected_items.extend(write_extracted_prompt_archives(target_dir, prompt_records))
 
     # 카테고리 우선순위 -> 프로젝트 -> 상대경로 순 정렬
     cat_order = {k: idx for idx, k in enumerate(CATEGORY_META.keys())}
     collected_items.sort(key=lambda x: (cat_order.get(x.category, 99), x.project, x.display_rel_path))
+
+    # 저장소별 디렉터리(by-repo/) 및 결정사항 통합 목차(DECISIONS_INDEX.md) 생성
+    write_by_repo_structure_and_decisions_index(target_dir, workspace_root, collected_items, prompt_records)
 
     # INDEX.md 및 MANIFEST.json 기록
     index_path = generate_index_markdown(
@@ -2036,7 +2660,7 @@ def main() -> None:
 
     print(f"🔍 스캔 시작 워크스페이스: {workspace_root}")
     if not args.no_global:
-        print(f"🌐 글로벌 AI 경로 포함  : {CLAUDE_HOME}, {GEMINI_HOME}/antigravity*")
+        print(f"🌐 글로벌 AI 경로 포함  : {CLAUDE_HOME}, {GEMINI_HOME}, {CODEX_HOME}, {CURSOR_HOME}")
     print(f"📂 중앙 저장소 대상 경로: {target_dir}\n")
 
     items, prompt_count, index_path, manifest_path = collect_all(
@@ -2056,14 +2680,17 @@ def main() -> None:
 
     if not args.no_global:
         print(f"\n💬 [프롬프트 전수 추출 결과]")
-        print(f"  - Claude · Antigravity · Gemini 통합 고유 프롬프트: 총 {prompt_count:,}건 추출 완료")
+        print(f"  - Claude · Antigravity · Codex · Cursor 통합 고유 프롬프트: 총 {prompt_count:,}건 추출 완료")
         print(f"  - 전체 시계열 마크다운: {target_dir / 'prompt__EXTRACTED__ALL_PROMPTS_TIMELINE.md'}")
         print(f"  - Claude 프로젝트별  : {target_dir / 'prompt__EXTRACTED__CLAUDE_PROMPTS_BY_PROJECT.md'}")
         print(f"  - Antigravity 세션별 : {target_dir / 'prompt__EXTRACTED__ANTIGRAVITY_GEMINI_PROMPTS.md'}")
+        print(f"  - Codex · Cursor 모음: {target_dir / 'prompt__EXTRACTED__CODEX_CURSOR_PROMPTS.md'}")
         print(f"  - 통합 JSONL 데이터셋 : {target_dir / 'prompt__EXTRACTED__ALL_PROMPTS_DATASET.jsonl'}")
 
-    print(f"\n✨ 완료! 총 {len(items)}개의 파일이 '{target_dir}' 폴더에 평탄(flat)하게 수집되었습니다.")
+    print(f"\n✨ 완료! 총 {len(items)}개의 파일이 '{target_dir}' (평탄 + by-repo/ 저장소별 폴더)에 수집되었습니다.")
     print(f"   📑 통합 목차 및 출처 인덱스 : {index_path}")
+    print(f"   🧭 저장소별 결정사항 인덱스 : {target_dir / 'DECISIONS_INDEX.md'}")
+    print(f"   📂 저장소별 분류 디렉터리   : {target_dir / 'by-repo'}")
     print(f"   🧾 원본 경로 매핑 매니페스트: {manifest_path}")
 
 
@@ -2127,3 +2754,11 @@ if __name__ == "__main__":  # pragma: no cover
 # 14 프로그램 진입점
 #   설명: CLI 인자를 해석해 --test(테스트만), -f/--find(키워드 검색), 기본(전체 수집) 중 하나를 수행한다.
 #   관련: build_arg_parser(), collect_all()
+# 15 Codex·Cursor 프롬프트 추출
+#   설명: ~/.codex SQLite(읽기 전용 URI) 및 sessions/*.jsonl, ~/.cursor/projects/*/agent-transcripts/*.jsonl에서
+#   설명: Guardian review·시스템 래퍼를 제외한 사용자 프롬프트를 추출해 통합 시계열/JSONL에 병합한다.
+#   관련: CODEX_HOME, CURSOR_HOME, _read_sqlite_readonly()
+# 16 저장소별 by-repo 트리 및 결정사항 통합 인덱스
+#   설명: 평탄 수집본과 별개로 저장소마다 by-repo/<저장소>/{decisions,tasks,prompts/PROMPTS.md,REPO_SUMMARY.md}를 생성하고
+#   설명: 최상위 DECISIONS_INDEX.md에서 ADR·Claude 메모리·플랜·마찰·전역 규칙을 한눈에 연결한다.
+#   관련: _resolve_repo_bucket(), DECISION_DIGEST_SUBCATS, LEGACY_PROJECT_ALIASES

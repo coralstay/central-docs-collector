@@ -5,7 +5,7 @@
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-11-06'
-# updated_date: '2026-11-06'
+# updated_date: '2026-11-29'
 # ---
 # [설계 메모]
 # 기존 배너 정보: File Name = test_central_docs_collector.py.
@@ -15,6 +15,7 @@ from __future__ import annotations
 import ast
 import importlib.util
 import json
+import sqlite3
 import sys
 import tempfile
 import unicodedata
@@ -390,7 +391,9 @@ class TestPromptExtractionAndEndToEndCollection(unittest.TestCase):
         )
 
         with mock.patch.object(collector, "CLAUDE_HOME", self.mock_claude), \
-             mock.patch.object(collector, "GEMINI_HOME", self.mock_gemini):  # ---- 3
+             mock.patch.object(collector, "GEMINI_HOME", self.mock_gemini), \
+             mock.patch.object(collector, "CODEX_HOME", self.root / "no-codex"), \
+             mock.patch.object(collector, "CURSOR_HOME", self.root / "no-cursor"):  # ---- 3
             items, prompt_count, index_path, manifest_path = collector.collect_all(
                 workspace_root=self.ws,
                 target_dir=self.target,
@@ -575,9 +578,11 @@ class TestFullCoverageEdgeCasesAndCLI(unittest.TestCase):
         self.assertIn("github-gardenning", projects)
 
     def test_global_scanners_all_branches(self) -> None:
-        # 존재하지 않는 CLAUDE_HOME / GEMINI_HOME
+        # 존재하지 않는 CLAUDE_HOME / GEMINI_HOME / CODEX_HOME / CURSOR_HOME
         with mock.patch.object(collector, "CLAUDE_HOME", self.root / "no-claude"), \
-             mock.patch.object(collector, "GEMINI_HOME", self.root / "no-gemini"):
+             mock.patch.object(collector, "GEMINI_HOME", self.root / "no-gemini"), \
+             mock.patch.object(collector, "CODEX_HOME", self.root / "no-codex"), \
+             mock.patch.object(collector, "CURSOR_HOME", self.root / "no-cursor"):
             self.assertEqual(collector.scan_global_ai_dirs(), [])
 
         mock_claude = self.root / ".claude"
@@ -603,7 +608,9 @@ class TestFullCoverageEdgeCasesAndCLI(unittest.TestCase):
         self._touch(mock_gemini, "antigravity-cli/skills/s1/SKILL.md")
 
         with mock.patch.object(collector, "CLAUDE_HOME", mock_claude), \
-             mock.patch.object(collector, "GEMINI_HOME", mock_gemini):
+             mock.patch.object(collector, "GEMINI_HOME", mock_gemini), \
+             mock.patch.object(collector, "CODEX_HOME", self.root / "no-codex"), \
+             mock.patch.object(collector, "CURSOR_HOME", self.root / "no-cursor"):
             global_items = collector.scan_global_ai_dirs()
 
         subcats = {it[2] for it in global_items}
@@ -700,7 +707,9 @@ class TestFullCoverageEdgeCasesAndCLI(unittest.TestCase):
         )
 
         with mock.patch.object(collector, "CLAUDE_HOME", mock_claude), \
-             mock.patch.object(collector, "GEMINI_HOME", mock_gemini):
+             mock.patch.object(collector, "GEMINI_HOME", mock_gemini), \
+             mock.patch.object(collector, "CODEX_HOME", self.root / "no-codex"), \
+             mock.patch.object(collector, "CURSOR_HOME", self.root / "no-cursor"):
             recs = collector.extract_all_prompt_records()
 
         texts = [r.prompt_text for r in recs]
@@ -824,8 +833,137 @@ class TestFullCoverageEdgeCasesAndCLI(unittest.TestCase):
         with mock.patch.object(sys, "argv", ["prog", "-w", str(self.ws), "-t", str(self.target)]), \
              mock.patch.object(collector, "run_self_tests"), \
              mock.patch.object(collector, "CLAUDE_HOME", self.root / "no-claude"), \
-             mock.patch.object(collector, "GEMINI_HOME", self.root / "no-gemini"):
+             mock.patch.object(collector, "GEMINI_HOME", self.root / "no-gemini"), \
+             mock.patch.object(collector, "CODEX_HOME", self.root / "no-codex"), \
+             mock.patch.object(collector, "CURSOR_HOME", self.root / "no-cursor"):
             collector.main()
+
+    def test_codex_cursor_gemini_rules_and_by_repo_decisions_structure(self) -> None:
+        # 1) 워크스페이스 저장소 2개 준비
+        self._touch(self.ws, "dev-tools/dev-toolchain/backlog/decisions/decision-1 - 버전정책.md", "# ADR 1\n")
+        self._touch(self.ws, "dev-tools/dev-toolchain/backlog/tasks/task-1 - 작업.md", "# Task 1\n")
+        self._touch(self.ws, "upkeep/backlog/drafts/draft-1 - 마찰.md", "# Friction 1\n")
+
+        # 2) ~/.gemini/config/rules/*.md 준비
+        mock_gemini = self.root / ".gemini_v2"
+        self._touch(mock_gemini, "config/rules/coralstay-repo-ownership.md", "# 저장소별 담당\n")
+
+        # 3) ~/.claude 프로젝트 메모리 (레거시 별칭 langtoolchain -> dev-tools/dev-toolchain 매핑 검증) 및 플랜 준비
+        mock_claude = self.root / ".claude_v2"
+        self._touch(mock_claude, "projects/-Users-test-githubs-langtoolchain/memory/MEMORY.md", "# 메모리\n")
+        self._touch(mock_claude, "plans/plan-v2.md", "# 플랜\n")
+
+        # 4) ~/.codex SQLite (state_5, thread_history_1, memories_1, goals_1) + session_index + skills + rollout 준비
+        mock_codex = self.root / ".codex_v2"
+        mock_codex.mkdir(parents=True)
+        self._touch(mock_codex, "session_index.jsonl", '{"id":"t1","thread_name":"test"}\n')
+        self._touch(mock_codex, "skills/my-codex-skill/SKILL.md", "# Codex Skill\n")
+
+        con_s = sqlite3.connect(mock_codex / "state_5.sqlite")
+        con_s.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT NOT NULL)")
+        con_s.execute("INSERT INTO threads VALUES (?, ?)", ("t-1", str(Path.home() / "githubs/dev-tools/dev-toolchain")))
+        con_s.commit()
+        con_s.close()
+
+        con_h = sqlite3.connect(mock_codex / "thread_history_1.sqlite")
+        con_h.execute("CREATE TABLE thread_items (thread_id TEXT, created_at_ms INTEGER, item_type TEXT, item_json TEXT)")
+        con_h.execute(
+            "INSERT INTO thread_items VALUES (?, ?, ?, ?)",
+            ("t-1", 1791774636977, "userMessage", json.dumps({"content": [{"type": "text", "text": "코덱스 실전 프롬프트"}]}, ensure_ascii=False)),
+        )
+        con_h.execute(
+            "INSERT INTO thread_items VALUES (?, ?, ?, ?)",
+            ("t-1", 1791774640000, "userMessage", json.dumps({"content": [{"type": "text", "text": "The following is the Codex agent history added since your last approval assessment."}]}))
+        )
+        con_h.commit()
+        con_h.close()
+
+        con_m = sqlite3.connect(mock_codex / "memories_1.sqlite")
+        con_m.execute("CREATE TABLE stage1_outputs (thread_id TEXT, raw_memory TEXT, rollout_summary TEXT, generated_at INTEGER)")
+        con_m.execute("INSERT INTO stage1_outputs VALUES (?, ?, ?, ?)", ("t-1", "핵심 기억 내용", "요약", 1791774700))
+        con_m.commit()
+        con_m.close()
+
+        con_g = sqlite3.connect(mock_codex / "goals_1.sqlite")
+        con_g.execute("CREATE TABLE thread_goals (thread_id TEXT, goal_id TEXT, objective TEXT, status TEXT)")
+        con_g.execute("INSERT INTO thread_goals VALUES (?, ?, ?, ?)", ("t-1", "g-1", "목표 달성", "active"))
+        con_g.commit()
+        con_g.close()
+
+        self._touch(
+            mock_codex,
+            "sessions/2026/10/12/rollout-t2.jsonl",
+            "\n".join([
+                json.dumps({"type": "session_meta", "payload": {"id": "t-2", "cwd": str(Path.home() / "githubs/upkeep")}}),
+                json.dumps({"type": "response_item", "timestamp": "2026-10-12T04:00:00Z", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "코덱스 롤아웃 프롬프트"}]}}),
+                json.dumps({"type": "response_item", "timestamp": "2026-10-12T04:00:01Z", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "<environment_context>skip</environment_context>"}]}}),
+            ]),
+        )
+
+        # 5) ~/.cursor 에이전트·스킬·규칙·트랜스크립트 준비
+        mock_cursor = self.root / ".cursor_v2"
+        self._touch(mock_cursor, "agents/reviewer.md", "# Cursor Agent\n")
+        self._touch(mock_cursor, "skills-cursor/automate/SKILL.md", "# Cursor Skill\n")
+        self._touch(mock_cursor, "skills-cursor/canvas/sdk/ignored.d.ts", "export {};\n")
+        self._touch(mock_cursor, "projects/my-proj/rules/style.md", "# Cursor Rule\n")
+        self._touch(
+            mock_cursor,
+            "projects/Users-test-GitByBit/agent-transcripts/c-1/c-1.jsonl",
+            json.dumps({
+                "role": "user",
+                "message": {"content": [{"type": "text", "text": "<user_query>\n커서 단축키 알려줘\n</user_query>"}]},
+            }, ensure_ascii=False),
+        )
+
+        with mock.patch.object(collector, "CLAUDE_HOME", mock_claude), \
+             mock.patch.object(collector, "GEMINI_HOME", mock_gemini), \
+             mock.patch.object(collector, "CODEX_HOME", mock_codex), \
+             mock.patch.object(collector, "CURSOR_HOME", mock_cursor):
+            items, prompt_count, index_path, _ = collector.collect_all(
+                workspace_root=self.ws,
+                target_dir=self.target,
+                include_global=True,
+            )
+
+        subcats = {i.subcategory for i in items}
+        self.assertIn("antigravity-global-rule", subcats)
+        self.assertIn("codex-session-index", subcats)
+        self.assertIn("global-codex-skill", subcats)
+        self.assertIn("codex-memory-goal", subcats)
+        self.assertIn("global-cursor-agent", subcats)
+        self.assertIn("global-cursor-skill", subcats)
+        self.assertIn("cursor-project-rule", subcats)
+        self.assertIn("extracted-codex-cursor-prompts", subcats)
+        # Guardian review와 <environment_context>는 제외되어 정확히 3건 추출
+        self.assertEqual(prompt_count, 3)
+
+        # 저장소별 by-repo/ 구조 및 DECISIONS_INDEX.md 검증
+        self.assertTrue((self.target / "DECISIONS_INDEX.md").is_file())
+        dec_idx = (self.target / "DECISIONS_INDEX.md").read_text(encoding="utf-8")
+        self.assertIn("dev-tools/dev-toolchain", dec_idx)
+        self.assertIn("coralstay-repo-ownership.md", dec_idx)
+
+        # langtoolchain Claude 메모리가 by-repo/dev-tools/dev-toolchain/decisions/로 자동 귀속되었는지 확인
+        dt_dec_dir = self.target / "by-repo" / "dev-tools" / "dev-toolchain" / "decisions"
+        self.assertTrue(dt_dec_dir.is_dir())
+        dt_dec_names = [p.name for p in dt_dec_dir.iterdir()]
+        self.assertTrue(any("decision-1" in n for n in dt_dec_names))
+        self.assertTrue(any("MEMORY.md" in n for n in dt_dec_names))
+        # 태스크는 tasks/로 분리되고 decisions/에는 섞이지 않아야 함
+        self.assertTrue((self.target / "by-repo" / "dev-tools" / "dev-toolchain" / "tasks").is_dir())
+        # 저장소별 프롬프트 모음 PROMPTS.md 생성 검증
+        dt_prompts = (self.target / "by-repo" / "dev-tools" / "dev-toolchain" / "prompts" / "PROMPTS.md").read_text(encoding="utf-8")
+        self.assertIn("코덱스 실전 프롬프트", dt_prompts)
+        upkeep_prompts = (self.target / "by-repo" / "upkeep" / "prompts" / "PROMPTS.md").read_text(encoding="utf-8")
+        self.assertIn("코덱스 롤아웃 프롬프트", upkeep_prompts)
+        # Codex 메모리·목표 마크다운 내용 검증
+        codex_mem_md = (self.target / "decision__EXTRACTED__CODEX_MEMORIES_GOALS.md").read_text(encoding="utf-8")
+        self.assertIn("핵심 기억 내용", codex_mem_md)
+        self.assertIn("목표 달성", codex_mem_md)
+        # Codex/Cursor 프롬프트 아카이브 검증
+        cc_md = (self.target / "prompt__EXTRACTED__CODEX_CURSOR_PROMPTS.md").read_text(encoding="utf-8")
+        self.assertIn("커서 단축키 알려줘", cc_md)
+        self.assertTrue(index_path.is_file())
 
 
 if __name__ == "__main__":
