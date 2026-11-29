@@ -48,6 +48,9 @@
 #   7) 스캔할 워크스페이스(-w) 또는 저장할 타겟 폴더(-t) 직접 지정
 #      $ ~/githubs/dev-tools/central-docs-collector/central-docs-collector.py -w ~/githubs -t ~/central-docs
 #
+#   8) launchd 자동 실행용: 로컬 Git 스냅샷 자동 커밋(--git-snapshot) + 경고 시 macOS 알림(--notify)
+#      $ ~/githubs/dev-tools/central-docs-collector/central-docs-collector.py --git-snapshot --notify
+#
 # ■ 수동 커스터마이징 방법 (파일 추가/제외하고 싶을 때)
 #   - 아래 [섹션 1] 사용자 설정(USER CONFIGURATION)의 상수 집합(set)에
 #     파일명이나 폴더명을 추가/삭제한 뒤 실행하면 즉시 반영 및 테스트 검증됩니다.
@@ -140,6 +143,8 @@
 # │ CURSOR_TS_RE                 │ re.Pattern[str]         │ Cursor 로그의 <timestamp> 추출 정규식          │
 # │ DECISION_DIGEST_SUBCATS      │ set[str]                │ 결정사항 통합 뷰(DECISIONS_INDEX) 포함 세부분류│
 # │ LEGACY_PROJECT_ALIASES       │ dict[str, str]          │ 구 저장소명 -> 현 by-repo 저장소 경로 별칭 표  │
+# │ HIERARCHY_LAYER_META         │ dict[str, tuple]        │ L0~L4 프롬프트·컨텍스트 계층 정의 및 폴더명 표 │
+# │ HIERARCHY_REFERENCES         │ tuple[tuple, ...]       │ Chip Huyen 저서 및 핵심 논문 근거 인용 목록    │
 # │ MAX_FLAT_FILENAME_BYTES      │ int                     │ 평탄화 파일명 최대 UTF-8 바이트 수 (240)       │
 # │ CATEGORY_META                │ dict[str, tuple]        │ 6대 수집 관점 코드 -> (표시 제목, 상세 설명)   │
 # │ PROMPT_EXACT_NAMES           │ set[str]                │ 프롬프트 명세서로 즉시 분류할 파일명 집합      │
@@ -198,7 +203,14 @@
 # │ write_codex_memories_goals_archive() ->list │ ~/.codex SQLite 메모리·목표 테이블을 마크다운으로 추출    │
 # │ write_extracted_prompt_archives() -> list   │ 추출된 프롬프트로 4종 마크다운 아카이브 + 1종 JSONL 생성  │
 # │ _resolve_repo_bucket(...) -> str            │ 수집 항목·프롬프트를 by-repo/<저장소> 표준 버킷으로 귀속  │
-# │ write_by_repo_structure_and_decisions_index │ 저장소별 by-repo/ 트리 및 DECISIONS_INDEX.md 생성         │
+# │ classify_hierarchy_layer(...) -> str        │ 수집 항목을 L0~L4 프롬프트·컨텍스트 계층으로 분류         │
+# │ load_existing_prompt_records(path) -> list  │ 기존 JSONL 프롬프트 로드 (원본 TTL 삭제 대비 영구 보존)   │
+# │ extract_git_commit_logs(ws_root) -> dict    │ 워크스페이스 전체 Git 저장소의 수동/AI 커밋 이력 추출     │
+# │ write_by_repo_structure_and_decisions_index │ L0~L4 by-repo/ 트리·GIT_LOG·DECISIONS_INDEX.md 생성       │
+# │ write_prompt_hierarchy_markdown(...) ->Path │ L0~L4 프롬프트 계층 인덱스 및 논문 근거 문서 생성         │
+# │ generate_coverage_audit_markdown(...)       │ 누락 감사 리포트(COVERAGE_AUDIT.md) 및 단조증가 검증      │
+# │ commit_local_git_snapshot(...) -> bool      │ ~/central-docs 로컬 Git 스냅샷 자동 커밋(--git-snapshot)  │
+# │ send_macos_notification(title, msg) -> None │ 경고/실패 시 macOS 네이티브 알림 전송(--notify)           │
 # │ generate_index_markdown(...) -> Path        │ 카테고리/프로젝트/저장소 통계 및 링크가 담긴 INDEX.md 생성│
 # │ _validate_target_dir(ws_root, target_dir)   │ 타겟 폴더가 워크스페이스 내부/상위/홈인지 안전 검증       │
 # │ _clean_previous_managed_files(...)          │ 재수집 전 이전 MANIFEST 기준 파일 또는 고아 파일 정리     │
@@ -467,6 +479,7 @@ LEGACY_PROJECT_ALIASES: dict[str, str] = {
     "claude-rails": "coralstay-software-factory/claude-code-agile-hooks",
     "aws-launcher": "freeride/devOps-LifeCycle",
     "gdrive-book-markdown-pipeline": "freeride/doctree",
+    "pdf-to-markdown": "freeride/doctree",
     "doctree": "freeride/doctree",
     "react-next-spring-postgresql-terraform-aws": "toy-project/react-next-spring-postgresql-terraform-aws",
     "simple-react-spring-web": "toy-project/react-next-spring-postgresql-terraform-aws",
@@ -474,6 +487,101 @@ LEGACY_PROJECT_ALIASES: dict[str, str] = {
     "jls": "freeride/handcrafted-java",
 }
 
+
+
+# 1-7. L0~L4 프롬프트 · 컨텍스트 계층구조 정의 (Instruction & Context Hierarchy)  # ---- 17
+#   - Key  : 계층 코드 ('L0-system-policy' .. 'L4-execution-trace')
+#   - Value: (폴더명, 표시 제목, 우선순위/역할 설명, 핵심 문헌 근거 요약)
+HIERARCHY_LAYER_META: dict[str, tuple[str, str, str, str]] = {
+    "L0-system-policy": (
+        "00-L0-system-policy",
+        "🛡️ L0 · System / Constitution (최상위 불변 정책 · 전역 규칙)",
+        "하위 지시가 절대 덮어쓸 수 없는 전역 소유권 규칙, 보안 정책, CI/운영 가드레일",
+        "Wallace et al. (2024, arXiv:2404.13208) Privileged System Tier; Chip Huyen (2025, Ch.5) System Prompt & Instruction Hierarchy",
+    ),
+    "L1-repo-context": (
+        "01-L1-repo-context",
+        "🏛️ L1 · Developer Spec & Long-Term Memory (저장소 규범 · ADR · 장기 메모리)",
+        "프로젝트 지침(CLAUDE.md/AGENTS.md), ADR, 설계서, 프로젝트 장기 메모리, 워크스페이스 SSOT(.tsv)",
+        "Chip Huyen (2025, Ch.5-6) Separating Prompts from Code & Memory; Packer et al. (2023, arXiv:2310.08560) Core/Archival Memory",
+    ),
+    "L2-skills-tools": (
+        "02-L2-skills-tools",
+        "🧩 L2 · Skills · Commands · Hooks (재사용 프롬프트 카탈로그 & 도구 스키마)",
+        "파라미터화된 스킬(SKILL.md), 슬래시 커맨드, 훅 스크립트, 커스텀 에이전트 정의",
+        "Chip Huyen (2025, Ch.5) Prompt Catalog & Versioning; Chen et al. (2025, arXiv:2503.02400) Promptware Engineering",
+    ),
+    "L3-intent-prompts": (
+        "03-L3-intent-prompts",
+        "💬 L3 · User Intent & Working Plans (사용자 프롬프트 · 실행 계획 · 태스크)",
+        "4대 AI 도구 사용자 프롬프트(영구 병합), 플랜, Antigravity 브레인 산출물, 백로그 태스크·초안",
+        "Wallace et al. (2024) User Message Tier; Schulhoff et al. (2024, arXiv:2406.06608) Prompt Taxonomy; Anthropic (2025)",
+    ),
+    "L4-execution-trace": (
+        "04-L4-execution-trace",
+        "🔎 L4 · Execution Trace & Evidence (Git 커밋 · 실행 궤적 · 시행착오 · 감사 로그)",
+        "수동·AI Git 커밋 이력(서명·트레일러), Dead-end 레지스트리, 바운티, 스탠드업, 파이프라인·누락 감사 로그",
+        "Bouzenia & Pradel (2025, arXiv:2506.18824) Thought-Action-Result Trajectories; Mei et al. (2025, arXiv:2507.13334)",
+    ),
+}
+
+# 프롬프트 · 컨텍스트 계층구조의 책/논문/엔지니어링 근거 목록
+HIERARCHY_REFERENCES: tuple[tuple[str, str, str, str], ...] = (
+    (
+        "Chip Huyen (O'Reilly, 2025)",
+        "AI Engineering: Building Applications with Foundation Models (Ch.5 Prompt Engineering & Ch.6 RAG and Agents)",
+        "https://www.oreilly.com/library/view/ai-engineering/9781098166298/",
+        "System vs User Prompt 분리, Instruction Hierarchy(OpenAI 2024 인용), 위치 편향(Lost in the Middle), 프롬프트 카탈로그·버전 관리, 에이전트 메모리 계층 제시",
+    ),
+    (
+        "Wallace et al. (OpenAI, 2024)",
+        "The Instruction Hierarchy: Training LLMs to Prioritize Privileged Instructions (arXiv:2404.13208)",
+        "https://arxiv.org/abs/2404.13208",
+        "System > User > Tool Output 권한 계층 정립 — 하위 계층 입력이 상위 정책을 덮어쓰지 못하도록 모델·설계 수준 계층화",
+    ),
+    (
+        "Liu et al. (Stanford/UC Berkeley, 2023 / TACL 2024)",
+        "Lost in the Middle: How Language Models Use Long Contexts (arXiv:2307.03172)",
+        "https://arxiv.org/abs/2307.03172",
+        "긴 컨텍스트 중간 구간 정보 유실(U자형 주의 곡선) 실증 — 핵심 규칙(L0)·현재 의도(L3)를 평탄 덤프가 아닌 계층 경계로 분리해야 하는 근거",
+    ),
+    (
+        "Packer et al. (UC Berkeley, 2023)",
+        "MemGPT: Towards LLMs as Operating Systems (arXiv:2310.08560)",
+        "https://arxiv.org/abs/2310.08560",
+        "OS 가상 메모리 비유 기반 Core Memory(L1) / Working Context(L3) / Recall·Archival Storage(L4) 계층 메모리 모델 제시",
+    ),
+    (
+        "Schulhoff et al. (UMD/OpenAI/Stanford/Microsoft, 2024)",
+        "The Prompt Report: A Systematic Survey of Prompt Engineering Techniques (arXiv:2406.06608)",
+        "https://arxiv.org/abs/2406.06608",
+        "1,565편 체계적 문헌 조사 기반 33개 표준 용어 및 58종 프롬프팅 기법 분류체계(Taxonomy) 정립",
+    ),
+    (
+        "Chen et al. (2025, ACM TOSEM)",
+        "Promptware Engineering: Software Engineering for Prompt-Enabled Systems (arXiv:2503.02400)",
+        "https://arxiv.org/abs/2503.02400",
+        "프롬프트를 일급 소프트웨어 산출물(Promptware)로 보고 요구사항·설계·테스트·버전 진화 수명주기 적용 제안",
+    ),
+    (
+        "Bouzenia & Pradel (CISPA/Stuttgart, 2025, ASE)",
+        "Understanding Software Engineering Agents: A Study of Thought-Action-Result Trajectories (arXiv:2506.18824)",
+        "https://arxiv.org/abs/2506.18824",
+        "코딩 에이전트의 Thought-Action-Result 궤적(Trajectory) 통합 로그 형식 및 성공/실패 안티패턴 실증 분석",
+    ),
+    (
+        "Mei et al. (2025)",
+        "A Survey of Context Engineering for Large Language Models (arXiv:2507.13334)",
+        "https://arxiv.org/abs/2507.13334",
+        "단일 프롬프트에서 전체 컨텍스트 페이로드(규칙·도구·메모리·실행 궤적) 공학으로의 패러다임 전환 정식화",
+    ),
+    (
+        "Anthropic Applied AI (2025)",
+        "Effective Context Engineering for AI Agents",
+        "https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents",
+        "Context Rot 대응을 위한 고신호 토큰 선별, 시스템 프롬프트 구획화(L0), 구조화 노트(L3), 컴팩션·서브에이전트 패턴 제시",
+    ),
+)
 
 # ==============================================================================
 # [섹션 2] 데이터 모델 (DATA MODELS)
@@ -508,6 +616,7 @@ class CollectedItem:
     size_bytes: int
     modified_at: str
     sha256: str
+    hierarchy_layer: str = ""
 
 
 @dataclass
@@ -814,6 +923,9 @@ def classify_workspace_file(
             return ("ops-sec", "repo-governance")
         return None
 
+    if "workspace" in parts and ext == ".tsv":
+        return ("ops-sec", "workspace-manifest")
+
     if "policy" in parts and ext == ".rego":
         return ("ops-sec", "security-policy")
 
@@ -879,6 +991,12 @@ def scan_workspace(workspace_root: Path, include_tasks: bool = True) -> list[tup
 
             for fname in filenames:
                 fpath = root_path / fname
+                if fpath.is_symlink():
+                    try:
+                        if fpath.resolve().is_relative_to(scan_root.resolve()):
+                            continue
+                    except (OSError, RuntimeError, ValueError):
+                        continue
                 classified = classify_workspace_file(fpath, scan_root, include_tasks=include_tasks)
                 if classified is None:
                     continue
@@ -1287,7 +1405,48 @@ def _normalize_cursor_project_slug(slug: str) -> str:
     return f"~/.cursor/projects/{_nfc(slug)}"
 
 
-def extract_all_prompt_records() -> list[PromptRecord]:
+
+def load_existing_prompt_records(dataset_path: Path) -> list[PromptRecord]:  # ---- 18
+    """
+    역할:
+        이전 수집에서 생성된 `prompt__EXTRACTED__ALL_PROMPTS_DATASET.jsonl`을 미리 읽어옵니다.
+        Claude(30일 기본 TTL)·Cursor 등이 오래된 원본 로그를 자동 정리하더라도 과거 프롬프트가
+        `~/central-docs`에서 영구 유실되지 않도록 합집합 병합(Append-only)에 사용합니다.
+    """
+    records: list[PromptRecord] = []
+    if not dataset_path.is_file():
+        return records
+    try:
+        with dataset_path.open("r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                    text = str(obj.get("prompt_text") or "").strip()
+                    if not text:
+                        continue
+                    records.append(
+                        PromptRecord(
+                            timestamp_iso=str(obj.get("timestamp_iso") or "unknown"),
+                            sort_ts=float(obj.get("sort_ts") or 0.0),
+                            tool=str(obj.get("tool") or "Unknown"),
+                            channel=str(obj.get("channel") or "archive"),
+                            project=str(obj.get("project") or "unknown"),
+                            session_id=str(obj.get("session_id") or "-"),
+                            source_path=str(obj.get("source_path") or str(dataset_path)),
+                            prompt_text=text,
+                        )
+                    )
+                except Exception:
+                    continue
+    except OSError:
+        return []
+    return records
+
+
+def extract_all_prompt_records(existing_records: list[PromptRecord] | None = None) -> list[PromptRecord]:
     """
     역할:
         Claude Code, Antigravity CLI, Antigravity IDE의 모든 히스토리 및 세션 트랜스크립트에서
@@ -1608,6 +1767,14 @@ def extract_all_prompt_records() -> list[PromptRecord]:
                         )
                     except Exception:
                         continue
+
+    # 7) 기존 아카이브(Append-only) 레코드 병합: 원본이 TTL 삭제돼도 과거 기록 보존
+    if existing_records:
+        for rec in existing_records:
+            add_record(
+                rec.timestamp_iso, rec.sort_ts, rec.tool, rec.channel,
+                rec.project, rec.session_id, rec.source_path, rec.prompt_text,
+            )
 
     records.sort(key=lambda r: (r.sort_ts, r.tool, r.session_id))
     return records
@@ -1988,26 +2155,165 @@ def _resolve_repo_bucket(project: str, display_rel_path: str, known_repos: set[s
     return "_global"
 
 
+
+def classify_hierarchy_layer(category: str, subcategory: str, display_rel_path: str = "") -> str:
+    """
+    역할:
+        수집 항목의 관점(category)·세부분류(subcategory)를 L0~L4 프롬프트·컨텍스트 계층 코드로 매핑합니다.
+    """
+    l0_subcats = {
+        "antigravity-global-rule", "global-claude-doc", "global-claude-config",
+        "agent-rule", "cursor-project-rule", "security-policy", "ci-workflow",
+        "repo-governance", "slo-spec", "hook-config-watch", "collector-script", "ops-config",
+    }
+    l1_subcats = {
+        "backlog-decision", "decision-index", "architecture-decision", "adr",
+        "lesson-learned", "claude-project-memory", "codex-memory-goal",
+        "agent-doc", "agent-config", "claude-setting", "agent-customization",
+        "legacy-project-claude-doc", "claude-chub-doc", "workspace-manifest",
+    }
+    l2_subcats = {
+        "global-cursor-agent",
+    }
+    l4_subcats = {
+        "dead-end-registry", "bounty-board", "hook-nerf-receipts", "dead-rules-audit",
+        "daily-standup-log", "session-recap-archive", "codex-session-index",
+        "hook-pipeline-log", "context-hogs-log", "git-commit-log",
+    }
+    if subcategory in l0_subcats:
+        return "L0-system-policy"
+    if subcategory in l4_subcats:
+        return "L4-execution-trace"
+    if category == "skill" or subcategory in l2_subcats:
+        return "L2-skills-tools"
+    if subcategory in l1_subcats or category == "design":
+        return "L1-repo-context"
+    if category == "prompt" or subcategory in {
+        "claude-plan", "antigravity-brain-artifact", "antigravity-brain-meta",
+        "backlog-task", "backlog-draft", "backlog-milestone", "backlog-index", "backlog-config",
+    }:
+        return "L3-intent-prompts"
+    if "rules" in _nfc(display_rel_path).lower():
+        return "L0-system-policy"
+    return "L4-execution-trace"
+
+
+def extract_git_commit_logs(workspace_root: Path) -> dict[str, list[dict[str, str]]]:  # ---- 19
+    """
+    역할:
+        워크스페이스(및 기본 모드 시 형제 `github-gardenning`) 하위의 모든 독립 Git 저장소에서
+        수동·AI 커밋 이력(해시·일시·작성자·서명 상태·서명자·제목·트레일러)을 읽기 전용으로 추출합니다.
+    """
+    git_bin = shutil.which("git")
+    if not git_bin:
+        return {}
+
+    roots_to_scan: list[tuple[Path, str | None]] = [(workspace_root, None)]
+    if workspace_root.resolve() == DEFAULT_WORKSPACE_DIR.resolve():
+        sibling_ws = workspace_root.parent / "github-gardenning"
+        if sibling_ws.is_dir():
+            roots_to_scan.append((sibling_ws, "github-gardenning"))
+
+    repo_dirs: list[tuple[Path, str]] = []
+    for scan_root, prefix_override in roots_to_scan:
+        for root_dir, dirnames, _ in os.walk(scan_root):
+            rpath = Path(root_dir)
+            has_git = ".git" in dirnames or (rpath / ".git").exists()
+            if has_git:
+                if prefix_override:
+                    bucket = prefix_override
+                else:
+                    try:
+                        rel = rpath.relative_to(scan_root)
+                        parts = [_nfc(p) for p in rel.parts]
+                        if not parts:
+                            bucket = _nfc(scan_root.name)
+                        elif len(parts) >= 3 and parts[0] == "coralstay-software-factory" and parts[1] == "components":
+                            bucket = f"{parts[0]}/{parts[2]}"
+                        elif len(parts) >= 2 and parts[0] in {"freeride", "toy-project", "dev-tools"}:
+                            bucket = f"{parts[0]}/{parts[1]}"
+                        else:
+                            bucket = "/".join(parts)
+                    except ValueError:
+                        bucket = _nfc(rpath.name)
+                repo_dirs.append((rpath, bucket))
+
+            dirnames[:] = [
+                d for d in dirnames
+                if d not in EXCLUDED_DIR_NAMES
+                and d not in EXTERNAL_NOISE_DIRS
+                and d != "worktrees"
+                and not d.endswith("-wt")
+                and not d.startswith("cmake-build-")
+            ]
+
+    commits_by_repo: dict[str, list[dict[str, str]]] = {}
+    fmt = "%x1e%h%x1f%ad%x1f%an%x1f%G?%x1f%GS%x1f%s%x1f%(trailers:only,unfold,separator= | )"
+    for repo_path, bucket in sorted(repo_dirs, key=lambda x: x[1]):
+        try:
+            res = subprocess.run(
+                [git_bin, "-C", str(repo_path), "log", "--date=format:%Y-%m-%d %H:%M", f"--format={fmt}"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=15,
+            )
+            if res.returncode != 0 or not res.stdout.strip():
+                continue
+        except Exception:
+            continue
+
+        entries: list[dict[str, str]] = []
+        for raw_rec in res.stdout.split("\x1e"):
+            raw_rec = raw_rec.strip()
+            if not raw_rec:
+                continue
+            cols = raw_rec.split("\x1f")
+            if len(cols) < 6:
+                continue
+            entries.append({
+                "hash": cols[0].strip(),
+                "date": cols[1].strip(),
+                "author": cols[2].strip(),
+                "sig_status": cols[3].strip(),
+                "signer": cols[4].strip() if len(cols) > 4 else "",
+                "subject": cols[5].strip(),
+                "trailers": cols[6].strip() if len(cols) > 6 else "",
+                "repo_path": str(repo_path),
+            })
+        if entries:
+            commits_by_repo[bucket] = entries
+
+    return commits_by_repo
+
+
 def write_by_repo_structure_and_decisions_index(  # ---- 16
     target_dir: Path,
     workspace_root: Path,
     items: list[CollectedItem],
     prompt_records: list[PromptRecord],
+    commits_by_repo: dict[str, list[dict[str, str]]] | None = None,
 ) -> tuple[Path, Path]:
     """
     역할:
-        수집된 모든 문서·결정사항·프롬프트를 저장소별 디렉터리(`by-repo/<저장소>/{decisions,tasks,prompts,agent,skill,design,ops-sec}`)로
-        분류 배치하고, 저장소별 요약(`REPO_SUMMARY.md`)·저장소별 프롬프트(`prompts/PROMPTS.md`) 및
-        최상위 결정사항 통합 목차(`DECISIONS_INDEX.md`)를 생성합니다.
+        수집된 모든 문서·결정사항·프롬프트·Git 커밋 이력을 L0~L4 프롬프트·컨텍스트 계층에 따라
+        저장소별 디렉터리(`by-repo/<저장소>/00-L0-system-policy .. 04-L4-execution-trace`)로
+        분류 배치하고, `REPO_SUMMARY.md`·`PROMPTS.md`·`GIT_LOG.md`·`DECISIONS_INDEX.md`를 생성합니다.
     """
     by_repo_dir = target_dir / "by-repo"
     by_repo_dir.mkdir(parents=True, exist_ok=True)
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    commits_map = commits_by_repo or {}
 
     known_repos = {
         it.project
         for it in items
         if it.origin_scope == "workspace" and it.project and not it.project.startswith("global-")
+    } | set(commits_map.keys())
+
+    l1_decision_subcats = {
+        "backlog-decision", "decision-index", "architecture-decision", "adr",
+        "lesson-learned", "claude-project-memory", "codex-memory-goal",
     }
 
     repo_items: dict[str, list[tuple[CollectedItem, str, Path]]] = {}
@@ -2015,20 +2321,27 @@ def write_by_repo_structure_and_decisions_index(  # ---- 16
         if it.origin_scope == "extracted-prompts":
             continue
         bucket = _resolve_repo_bucket(it.project, it.display_rel_path, known_repos)
-        if it.subcategory in DECISION_DIGEST_SUBCATS:
-            folder_kind = "decisions"
-        elif it.category == "decision":
-            folder_kind = "tasks"
-        else:
-            folder_kind = it.category
+        layer = it.hierarchy_layer or classify_hierarchy_layer(it.category, it.subcategory, it.display_rel_path)
+        layer_dir_name = HIERARCHY_LAYER_META[layer][0]
 
-        dest_dir = by_repo_dir / bucket / folder_kind
+        if layer == "L1-repo-context":
+            sub_dir = "decisions" if it.subcategory in l1_decision_subcats else "docs"
+            rel_folder = f"{layer_dir_name}/{sub_dir}"
+        elif layer == "L3-intent-prompts":
+            sub_dir = "tasks" if it.subcategory == "backlog-task" else "plans"
+            rel_folder = f"{layer_dir_name}/{sub_dir}"
+        elif layer == "L4-execution-trace":
+            rel_folder = f"{layer_dir_name}/logs"
+        else:
+            rel_folder = layer_dir_name
+
+        dest_dir = by_repo_dir / bucket / rel_folder
         dest_dir.mkdir(parents=True, exist_ok=True)
         src_copy = target_dir / it.flat_filename
         dest_file = dest_dir / it.flat_filename
         if src_copy.is_file():
             shutil.copy2(src_copy, dest_file)
-        repo_items.setdefault(bucket, []).append((it, folder_kind, dest_file))
+        repo_items.setdefault(bucket, []).append((it, layer, dest_file))
 
     repo_prompts: dict[str, list[PromptRecord]] = {}
     for rec in prompt_records:
@@ -2036,27 +2349,28 @@ def write_by_repo_structure_and_decisions_index(  # ---- 16
         repo_prompts.setdefault(bucket, []).append(rec)
 
     all_buckets = sorted(
-        set(repo_items.keys()) | set(repo_prompts.keys()),
+        set(repo_items.keys()) | set(repo_prompts.keys()) | set(commits_map.keys()),
         key=lambda b: ("" if b == "_global" else b),
     )
 
-    # 저장소별 prompts/PROMPTS.md 및 REPO_SUMMARY.md 작성
     for bucket in all_buckets:
         b_dir = by_repo_dir / bucket
         b_dir.mkdir(parents=True, exist_ok=True)
         b_entries = repo_items.get(bucket, [])
         b_prompts = repo_prompts.get(bucket, [])
+        b_commits = commits_map.get(bucket, [])
 
+        # L3: 저장소별 PROMPTS.md 작성
         prompts_md_path: Path | None = None
         if b_prompts:
-            p_dir = b_dir / "prompts"
+            p_dir = b_dir / HIERARCHY_LAYER_META["L3-intent-prompts"][0]
             p_dir.mkdir(parents=True, exist_ok=True)
             prompts_md_path = p_dir / "PROMPTS.md"
             plines = [
-                f"# 💬 `{bucket}` 프롬프트 아카이브",
+                f"# 💬 `{bucket}` 프롬프트 아카이브 (`L3 · User Intent`)",
                 "",
                 f"- **추출 일시**: `{now_str}`",
-                f"- **총 프롬프트 수**: **{len(b_prompts):,}건**",
+                f"- **총 프롬프트 수**: **{len(b_prompts):,}건** (Append-only 영구 보존)",
                 "",
                 "---",
                 "",
@@ -2071,91 +2385,389 @@ def write_by_repo_structure_and_decisions_index(  # ---- 16
                 ])
             prompts_md_path.write_text("\n".join(plines), encoding="utf-8")
 
-        dec_entries = [e for e in b_entries if e[1] == "decisions"]
-        task_entries = [e for e in b_entries if e[1] == "tasks"]
-        other_entries = [e for e in b_entries if e[1] not in {"decisions", "tasks"}]
+        # L4: 저장소별 GIT_LOG.md 작성 (수동 커밋 + AI 서명 커밋 + 트레일러)
+        git_log_path: Path | None = None
+        if b_commits:
+            g_dir = b_dir / HIERARCHY_LAYER_META["L4-execution-trace"][0]
+            g_dir.mkdir(parents=True, exist_ok=True)
+            git_log_path = g_dir / "GIT_LOG.md"
+            glines = [
+                f"# 🔎 `{bucket}` Git 커밋 이력 (`L4 · Execution Trace`)",
+                "",
+                f"- **추출 일시**: `{now_str}`",
+                f"- **저장소 경로**: `{b_commits[0]['repo_path']}`",
+                f"- **총 커밋 수**: **{len(b_commits):,}건**",
+                "",
+                "| 해시 | 일시 | 서명자 (`%G?`) | 작성자 | 커밋 제목 | 트레일러 |",
+                "| :--- | :--- | :--- | :--- | :--- | :--- |",
+            ]
+            for cm in b_commits:
+                signer_disp = f"`{cm['signer'] or '-'}` ({cm['sig_status']})"
+                glines.append(
+                    f"| `{cm['hash']}` | `{cm['date']}` | {signer_disp} | {_escape_md_table(cm['author'])} | "
+                    f"{_escape_md_table(cm['subject'])} | {_escape_md_table(cm['trailers'])} |"
+                )
+            git_log_path.write_text("\n".join(glines) + "\n", encoding="utf-8")
 
+        # 저장소별 REPO_SUMMARY.md 작성 (L0~L4 계층별 분포 + 핵심 결정 목록)
+        layer_counts = {lk: sum(1 for _, lyr, _ in b_entries if lyr == lk) for lk in HIERARCHY_LAYER_META}
+        dec_entries = [e for e in b_entries if e[0].subcategory in DECISION_DIGEST_SUBCATS]
         slines = [
-            f"# 📂 `{bucket}` 결정사항 · 프롬프트 · 문서 요약",
+            f"# 📂 `{bucket}` 프롬프트 · 컨텍스트 계층 요약 (`L0`~`L4`)",
             "",
             f"- **갱신 일시**: `{now_str}`",
-            f"- **핵심 결정·메모리·규칙·초안 (`decisions/`)**: **{len(dec_entries)}개**",
-            f"- **추출된 프롬프트 (`prompts/PROMPTS.md`)**: **{len(b_prompts):,}건**",
-            f"- **백로그 태스크 (`tasks/`)**: **{len(task_entries)}개** | **기타 문서 (`agent/skill/design/ops-sec`)**: **{len(other_entries)}개**",
+            f"- **핵심 결정·메모리·규칙·플랜·마찰**: **{len(dec_entries)}개** | **프롬프트(L3)**: **{len(b_prompts):,}건** | **Git 커밋(L4)**: **{len(b_commits):,}건**",
             "",
+            "## 🏛️ 계층별 자산 분포",
+            "",
+            "| 계층 | 폴더 | 파일 수 | 비고 |",
+            "| :--- | :--- | ---: | :--- |",
         ]
-        if prompts_md_path is not None:
-            slines.append(f"- 💬 **[이 저장소 프롬프트 전체 보기 (`prompts/PROMPTS.md`)](./prompts/PROMPTS.md)**")
-            slines.append("")
+        for lk, (ldir, ltitle, _, _) in HIERARCHY_LAYER_META.items():
+            extra = ""
+            if lk == "L3-intent-prompts" and prompts_md_path is not None:
+                extra = f"[`PROMPTS.md`](./{ldir}/PROMPTS.md) ({len(b_prompts):,}건)"
+            elif lk == "L4-execution-trace" and git_log_path is not None:
+                extra = f"[`GIT_LOG.md`](./{ldir}/GIT_LOG.md) ({len(b_commits):,}커밋)"
+            slines.append(f"| {ltitle} | `{ldir}/` | {layer_counts[lk]} | {extra} |")
 
-        slines.extend(["## 🧭 핵심 결정 · 메모리 · 규칙 · 초안 (`decisions/`)", ""])
+        slines.extend(["", "## 🧭 핵심 결정 · 메모리 · 규칙 · 플랜 · 마찰", ""])
         if not dec_entries:
             slines.append("- _핵심 결정 문서가 없습니다._")
         else:
             slines.extend([
-                "| 분류 | 원본 경로 | 로컬 사본 (`decisions/`) | 수정일 |",
-                "| :--- | :--- | :--- | :--- |",
+                "| 계층 | 분류 | 원본 경로 | `by-repo` 사본 | 수정일 |",
+                "| :--- | :--- | :--- | :--- | :--- |",
             ])
-            for it, _, dpath in sorted(dec_entries, key=lambda x: (x[0].subcategory, x[0].display_rel_path)):
+            for it, lyr, dpath in sorted(dec_entries, key=lambda x: (x[1], x[0].subcategory, x[0].display_rel_path)):
                 slines.append(
-                    f"| `{it.subcategory}` | [`{_escape_md_table(it.display_rel_path)}`]({_to_file_uri(it.source_path)}) | "
+                    f"| `{lyr}` | `{it.subcategory}` | [`{_escape_md_table(it.display_rel_path)}`]({_to_file_uri(it.source_path)}) | "
                     f"[`{_escape_md_table(dpath.name)}`]({_to_file_uri(dpath)}) | {it.modified_at} |"
                 )
         (b_dir / "REPO_SUMMARY.md").write_text("\n".join(slines) + "\n", encoding="utf-8")
 
     # 최상위 DECISIONS_INDEX.md 작성
     dec_index_path = target_dir / "DECISIONS_INDEX.md"
-    total_dec_docs = sum(1 for b in all_buckets for e in repo_items.get(b, []) if e[1] == "decisions")
+    total_dec_docs = sum(1 for b in all_buckets for it, _, _ in repo_items.get(b, []) if it.subcategory in DECISION_DIGEST_SUBCATS)
+    total_commits = sum(len(v) for v in commits_map.values())
     dlines: list[str] = [
         "# 🧭 저장소별 결정사항 & 프롬프트 통합 인덱스 (`DECISIONS_INDEX`)",
         "",
         f"- **최종 갱신**: `{now_str}`",
         f"- **스캔 워크스페이스**: `{workspace_root}`",
+        f"- **프롬프트·컨텍스트 계층 가이드**: [`PROMPT_HIERARCHY.md`]({_to_file_uri(target_dir / 'PROMPT_HIERARCHY.md')})",
+        f"- **누락 감사 리포트**: [`COVERAGE_AUDIT.md`]({_to_file_uri(target_dir / 'COVERAGE_AUDIT.md')})",
         f"- **저장소별 정리 디렉터리**: [`by-repo/`]({_to_file_uri(by_repo_dir)}) (**{len(all_buckets)}개** 버킷)",
-        f"- **핵심 결정·메모리·플랜·마찰·규칙 총계**: **{total_dec_docs:,}개** | **총 프롬프트**: **{len(prompt_records):,}건**",
+        f"- **핵심 결정·메모리·플랜·마찰·규칙 총계**: **{total_dec_docs:,}개** | **총 프롬프트**: **{len(prompt_records):,}건** | **총 Git 커밋**: **{total_commits:,}건**",
         "",
-        "## 📦 1. 저장소별 결정사항 · 프롬프트 요약표",
+        "## 📦 1. 저장소별 결정사항 · 프롬프트 · 커밋 요약표",
         "",
-        "| 저장소 (`by-repo/`) | ADR · 설계결정 | 메모리 · 플랜 · 전역규칙 | 초안 · 마찰 | 프롬프트 | 바로가기 |",
-        "| :--- | ---: | ---: | ---: | ---: | :--- |",
+        "| 저장소 (`by-repo/`) | ADR · 결정 (L1) | 메모리 · 플랜 · 규칙 (L0/L1/L3) | 초안 · 마찰 (L3/L4) | 프롬프트 (L3) | Git 커밋 (L4) | 바로가기 |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | :--- |",
     ]
     adr_subcats = {"backlog-decision", "decision-index", "architecture-decision", "adr", "lesson-learned"}
     mem_subcats = {"claude-project-memory", "claude-plan", "antigravity-global-rule", "agent-rule", "cursor-project-rule", "codex-memory-goal"}
     draft_subcats = {"backlog-draft", "dead-end-registry", "bounty-board", "dead-rules-audit"}
 
+    l3_folder = HIERARCHY_LAYER_META["L3-intent-prompts"][0]
+    l4_folder = HIERARCHY_LAYER_META["L4-execution-trace"][0]
     for bucket in all_buckets:
-        decs = [e for e in repo_items.get(bucket, []) if e[1] == "decisions"]
+        decs = [e for e in repo_items.get(bucket, []) if e[0].subcategory in DECISION_DIGEST_SUBCATS]
         adr_c = sum(1 for it, _, _ in decs if it.subcategory in adr_subcats)
         mem_c = sum(1 for it, _, _ in decs if it.subcategory in mem_subcats)
         dft_c = sum(1 for it, _, _ in decs if it.subcategory in draft_subcats)
         prm_c = len(repo_prompts.get(bucket, []))
+        cmt_c = len(commits_map.get(bucket, []))
         summary_uri = _to_file_uri(by_repo_dir / bucket / "REPO_SUMMARY.md")
         dir_uri = _to_file_uri(by_repo_dir / bucket)
         links = f"[요약]({summary_uri}) · [폴더]({dir_uri})"
         if prm_c > 0:
-            links += f" · [프롬프트]({_to_file_uri(by_repo_dir / bucket / 'prompts' / 'PROMPTS.md')})"
-        dlines.append(f"| **`{_escape_md_table(bucket)}`** | {adr_c} | {mem_c} | {dft_c} | {prm_c:,} | {links} |")
+            links += f" · [프롬프트]({_to_file_uri(by_repo_dir / bucket / l3_folder / 'PROMPTS.md')})"
+        if cmt_c > 0:
+            links += f" · [커밋]({_to_file_uri(by_repo_dir / bucket / l4_folder / 'GIT_LOG.md')})"
+        dlines.append(f"| **`{_escape_md_table(bucket)}`** | {adr_c} | {mem_c} | {dft_c} | {prm_c:,} | {cmt_c:,} | {links} |")
 
     dlines.extend(["", "---", "", "## 🗂️ 2. 저장소별 결정사항 상세 목록", ""])
     for bucket in all_buckets:
-        decs = [e for e in repo_items.get(bucket, []) if e[1] == "decisions"]
+        decs = [e for e in repo_items.get(bucket, []) if e[0].subcategory in DECISION_DIGEST_SUBCATS]
         if not decs:
             continue
         dlines.extend([
             f"### 📂 `{bucket}` ({len(decs)}건)",
             "",
-            "| 분류 | 원본 경로 | `by-repo` 사본 | 수정일 |",
-            "| :--- | :--- | :--- | :--- |",
+            "| 계층 | 분류 | 원본 경로 | `by-repo` 사본 | 수정일 |",
+            "| :--- | :--- | :--- | :--- | :--- |",
         ])
-        for it, _, dpath in sorted(decs, key=lambda x: (x[0].subcategory, x[0].display_rel_path)):
+        for it, lyr, dpath in sorted(decs, key=lambda x: (x[1], x[0].subcategory, x[0].display_rel_path)):
             dlines.append(
-                f"| `{it.subcategory}` | [`{_escape_md_table(it.display_rel_path)}`]({_to_file_uri(it.source_path)}) | "
+                f"| `{lyr}` | `{it.subcategory}` | [`{_escape_md_table(it.display_rel_path)}`]({_to_file_uri(it.source_path)}) | "
                 f"[`{_escape_md_table(dpath.name)}`]({_to_file_uri(dpath)}) | {it.modified_at} |"
             )
         dlines.append("")
 
     dec_index_path.write_text("\n".join(dlines), encoding="utf-8")
     return by_repo_dir, dec_index_path
+
+
+def write_prompt_hierarchy_markdown(
+    target_dir: Path,
+    items: list[CollectedItem],
+    prompt_count: int,
+    commits_by_repo: dict[str, list[dict[str, str]]],
+) -> Path:
+    """
+    역할:
+        L0~L4 프롬프트·컨텍스트 계층구조 전체 현황과 Chip Huyen 저서·핵심 논문 근거를 담은
+        `PROMPT_HIERARCHY.md`를 생성합니다.
+    """
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    out_path = target_dir / "PROMPT_HIERARCHY.md"
+    total_commits = sum(len(v) for v in commits_by_repo.values())
+
+    lines: list[str] = [
+        "# 🏛️ 프롬프트 · 컨텍스트 5계층 아카이브 (`PROMPT_HIERARCHY`)",
+        "",
+        f"- **최종 갱신**: `{now_str}`",
+        f"- **총 수집 자산**: **{len(items):,}개** | **영구 보존 프롬프트(L3)**: **{prompt_count:,}건** | **Git 커밋(L4)**: **{total_commits:,}건**",
+        f"- **저장소별 계층 폴더**: [`by-repo/`]({_to_file_uri(target_dir / 'by-repo')}) (각 저장소 아래 `00-L0`~`04-L4` 순 정렬)",
+        "",
+        "## 1. 5계층 구조 및 실시간 집계",
+        "",
+        "| 계층 | 폴더명 | 권한 · 성격 | 수집 현황 | 문헌 근거 |",
+        "| :--- | :--- | :--- | ---: | :--- |",
+    ]
+    for lk, (ldir, ltitle, ldesc, lbasis) in HIERARCHY_LAYER_META.items():
+        cnt = sum(1 for it in items if (it.hierarchy_layer or classify_hierarchy_layer(it.category, it.subcategory, it.display_rel_path)) == lk)
+        stat_str = f"{cnt:,}개"
+        if lk == "L3-intent-prompts":
+            stat_str += f" + 프롬프트 {prompt_count:,}건"
+        elif lk == "L4-execution-trace":
+            stat_str += f" + 커밋 {total_commits:,}건"
+        lines.append(f"| {ltitle} | `{ldir}/` | {ldesc} | **{stat_str}** | {lbasis} |")
+
+    lines.extend([
+        "",
+        "## 2. 왜 이 계층을 쓰는가 — Chip Huyen 저서 및 논문 근거",
+        "",
+        "> **Chip Huyen, _AI Engineering_ (O'Reilly, 2025)** Ch.5(*Prompt Engineering*)는 **System Prompt vs User Prompt 분리**, **Instruction Hierarchy**(OpenAI Wallace et al. 2024 인용), **위치 편향(Lost in the Middle)**, **프롬프트의 코드 분리·카탈로그·버전 관리**를 다루며, Ch.6(*RAG and Agents*)에서 **에이전트 메모리·컨텍스트 구성**을 다룹니다. 아래 5계층(`L0`→`L4`)은 이 프레임워크에 최신 소프트웨어 공학·컨텍스트 공학 논문을 결합해 개인 워크스페이스 전체에 적용한 실전 아키텍처입니다.",
+        "",
+        "| 저자 / 연도 | 저서 · 논문 제목 | 핵심 근거 및 본 아카이브 반영 지점 |",
+        "| :--- | :--- | :--- |",
+    ])
+    for author, title, url, summary in HIERARCHY_REFERENCES:
+        lines.append(f"| **{author}** | [{title}]({url}) | {summary} |")
+
+    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return out_path
+
+
+def generate_coverage_audit_markdown(  # ---- 20
+    target_dir: Path,
+    workspace_root: Path,
+    items: list[CollectedItem],
+    prompt_count: int,
+    preserved_prompt_count: int,
+    commits_by_repo: dict[str, list[dict[str, str]]],
+    prev_stats: dict[str, int],
+    include_global: bool = True,
+) -> tuple[Path, list[str]]:
+    """
+    역할:
+        워크스페이스 및 글로벌 AI 경로의 누락 여부(미분류 문서 0건 확인), Claude/Cursor TTL 보존 상태,
+        직전 스냅샷 대비 단조 증가 불변식(Monotonicity Guard)을 검증하여 `COVERAGE_AUDIT.md`를 생성합니다.
+    """
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    audit_path = target_dir / "COVERAGE_AUDIT.md"
+    collected_resolved = {Path(it.source_path).resolve() for it in items if it.source_path}
+    doc_exts = {".md", ".markdown", ".adoc", ".rst", ".org"}
+
+    unclassified_docs: list[str] = []
+    excluded_noise_docs = 0
+    excluded_secret_files = 0
+
+    roots_to_audit: list[Path] = [workspace_root]
+    if workspace_root.resolve() == DEFAULT_WORKSPACE_DIR.resolve():
+        sib = workspace_root.parent / "github-gardenning"
+        if sib.is_dir():
+            roots_to_audit.append(sib)
+
+    for scan_root in roots_to_audit:
+        for root_dir, dirnames, filenames in os.walk(scan_root):
+            rpath = Path(root_dir)
+            in_sample = "sample" in rpath.relative_to(scan_root).parts
+            kept_dirs = []
+            for d in dirnames:
+                if d in EXCLUDED_DIR_NAMES or d == "worktrees" or d.endswith("-wt") or d.startswith("cmake-build-"):
+                    continue
+                if d in EXTERNAL_NOISE_DIRS or d in {"content_data", "local"} or (in_sample and d == "pages"):
+                    excluded_noise_docs += 1
+                    continue
+                kept_dirs.append(d)
+            dirnames[:] = kept_dirs
+
+            for fname in filenames:
+                fpath = rpath / fname
+                if fpath.is_symlink():
+                    continue
+                if is_secret_or_blocked(fpath):
+                    excluded_secret_files += 1
+                    continue
+                ext = fpath.suffix.lower()
+                if ext not in doc_exts:
+                    continue
+                try:
+                    resolved = fpath.resolve()
+                    if resolved.stat().st_size == 0:
+                        continue
+                except OSError:
+                    continue
+                if resolved not in collected_resolved:
+                    try:
+                        rel_disp = _nfc(fpath.relative_to(scan_root).as_posix())
+                    except ValueError:
+                        rel_disp = _nfc(str(fpath))
+                    unclassified_docs.append(f"{scan_root.name}/{rel_disp}")
+
+    # 단조 증가 불변식 (Monotonicity Check)
+    warnings: list[str] = []
+    cur_decisions = sum(1 for it in items if it.subcategory in DECISION_DIGEST_SUBCATS)
+    cur_commits = sum(len(v) for v in commits_by_repo.values())
+    prev_prompts = prev_stats.get("extracted_prompt_count", 0)
+    prev_decisions = prev_stats.get("decision_digest_count", 0)
+    prev_total = prev_stats.get("total_count", 0)
+
+    if include_global and prev_prompts > 0 and prompt_count < prev_prompts:
+        warnings.append(f"프롬프트 수 감소 감지: 이전 {prev_prompts:,}건 -> 현재 {prompt_count:,}건")
+    if prev_decisions > 0 and cur_decisions < int(prev_decisions * 0.9):
+        warnings.append(f"핵심 결정 문서 10% 이상 감소 감지: 이전 {prev_decisions:,}개 -> 현재 {cur_decisions:,}개")
+    if unclassified_docs:
+        warnings.append(f"미분류 문서 파일 {len(unclassified_docs)}건 발견 (확인 필요)")
+
+    # Claude TTL 설정 상태 점검
+    claude_ttl_status = "확인 안 함 (--no-global)"
+    if include_global:
+        cs_path = CLAUDE_HOME / "settings.json"
+        if cs_path.is_file():
+            try:
+                cs_data = json.loads(cs_path.read_text(encoding="utf-8"))
+                ttl_val = cs_data.get("cleanupPeriodDays")
+                if ttl_val is None:
+                    claude_ttl_status = "미설정 (Claude 기본 30일 자동 삭제 — 단, Append-only 병합으로 아카이브 영구 보존 활성)"
+                else:
+                    claude_ttl_status = f"`cleanupPeriodDays = {ttl_val}` (+ Append-only 영구 보존 활성)"
+            except Exception:
+                claude_ttl_status = "파싱 불가 (+ Append-only 영구 보존 활성)"
+        else:
+            claude_ttl_status = "settings.json 없음"
+
+    status_badge = "✅ PASS (누락·감소 경고 0건)" if not warnings else f"⚠️ WARN ({len(warnings)}건 확인 필요)"
+    lines: list[str] = [
+        "# 🛡️ 완전성 검증 & 누락 감사 리포트 (`COVERAGE_AUDIT`)",
+        "",
+        f"- **검증 일시**: `{now_str}`",
+        f"- **종합 판정**: **{status_badge}**",
+        f"- **Claude 세션 보존 정책**: {claude_ttl_status}",
+        "",
+        "## 1. 단조 증가 불변식 (Monotonicity Guard)",
+        "",
+        "| 지표 | 이전 스냅샷 | 현재 스냅샷 | 변화 | 판정 |",
+        "| :--- | ---: | ---: | ---: | :---: |",
+        f"| 총 수집 파일 | {prev_total:,} | {len(items):,} | {len(items) - prev_total:+,} | {'✅' if len(items) >= prev_total or prev_total == 0 else 'ℹ️'} |",
+        f"| 핵심 결정·메모리·규칙·플랜 | {prev_decisions:,} | {cur_decisions:,} | {cur_decisions - prev_decisions:+,} | {'✅' if prev_decisions == 0 or cur_decisions >= int(prev_decisions * 0.9) else '⚠️'} |",
+        f"| 영구 보존 프롬프트 (Append-only) | {prev_prompts:,} | {prompt_count:,} | {prompt_count - prev_prompts:+,} | {'✅' if not include_global or prev_prompts == 0 or prompt_count >= prev_prompts else '⚠️'} |",
+        f"| 이전 아카이브에서 영구 승계된 프롬프트 | - | {preserved_prompt_count:,} | - | ✅ |",
+        f"| 저장소 Git 커밋 이력 (수동+AI) | - | {cur_commits:,} ({len(commits_by_repo)}개 저장소) | - | ✅ |",
+        "",
+        "## 2. 워크스페이스 문서 커버리지 감사",
+        "",
+        f"- **의도적 제외 (시크릿/차단 파일)**: `{excluded_secret_files:,}개` (보안 불변식 유지)",
+        f"- **의도적 제외 (노이즈·서적 실습·local 디렉터리 진입 차단)**: `{excluded_noise_docs:,}개` 폴더",
+        f"- **미분류/잠재 누락 문서 (`.md/.adoc/.rst/.org`)**: **{len(unclassified_docs)}건**",
+        "",
+    ]
+
+    if warnings:
+        lines.extend(["## ⚠️ 경고 목록", ""])
+        for w in warnings:
+            lines.append(f"- {w}")
+        lines.append("")
+
+    if unclassified_docs:
+        lines.extend(["### 미분류 문서 상세 (상위 50건)", ""])
+        for u in sorted(unclassified_docs)[:50]:
+            lines.append(f"- `{u}`")
+        lines.append("")
+
+    audit_path.write_text("\n".join(lines), encoding="utf-8")
+    return audit_path, warnings
+
+
+def commit_local_git_snapshot(target_dir: Path, file_count: int, prompt_count: int, commit_count: int) -> bool:
+    """
+    역할:
+        `--git-snapshot` 지정 시 중앙 저장소(`~/central-docs`)에 로컬 Git 저장소를 초기화하고
+        변경 사항이 있을 때만 비대화형 스냅샷 커밋(`commit.gpgsign=false`)을 남깁니다.
+        launchd 백그라운드 실행 시 사람 Touch ID 키가 절대 호출되지 않도록 로컬 설정을 격리합니다.
+    """
+    git_bin = shutil.which("git")
+    if not git_bin:
+        return False
+
+    git_dir = target_dir / ".git"
+    if not git_dir.exists():
+        subprocess.run([git_bin, "-C", str(target_dir), "init", "-b", "main"], capture_output=True, text=True, check=False)
+        subprocess.run([git_bin, "-C", str(target_dir), "config", "commit.gpgsign", "false"], capture_output=True, text=True, check=False)
+        subprocess.run([git_bin, "-C", str(target_dir), "config", "user.name", "central-docs-snapshot"], capture_output=True, text=True, check=False)
+        subprocess.run([git_bin, "-C", str(target_dir), "config", "user.email", "central-docs@local"], capture_output=True, text=True, check=False)
+
+    gitignore_path = target_dir / ".gitignore"
+    if not gitignore_path.exists():
+        gitignore_path.write_text(".DS_Store\n._*\n", encoding="utf-8")
+
+    subprocess.run([git_bin, "-C", str(target_dir), "add", "-A"], capture_output=True, text=True, check=False)
+    st = subprocess.run([git_bin, "-C", str(target_dir), "status", "--porcelain"], capture_output=True, text=True, check=False)
+    if not st.stdout.strip():
+        return False
+
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+    msg = f"snapshot: {now_str} (files={file_count}, prompts={prompt_count}, git_commits={commit_count})"
+    res = subprocess.run(
+        [
+            git_bin, "-C", str(target_dir),
+            "-c", "commit.gpgsign=false",
+            "-c", "user.name=central-docs-snapshot",
+            "-c", "user.email=central-docs@local",
+            "commit", "-m", msg,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return res.returncode == 0
+
+
+def send_macos_notification(title: str, message: str) -> None:
+    """
+    역할:
+        `--notify` 지정 시 경고·실패가 발생하면 macOS 알림 센터로 알림을 전송합니다.
+    """
+    if sys.platform != "darwin":
+        return
+    osascript = shutil.which("osascript")
+    if not osascript:
+        return
+    safe_title = title.replace('"', "'")
+    safe_msg = message.replace('"', "'")[:200]
+    try:
+        subprocess.run(
+            [osascript, "-e", f'display notification "{safe_msg}" with title "{safe_title}"'],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+    except Exception:
+        pass
 
 
 def generate_index_markdown(
@@ -2197,10 +2809,12 @@ def generate_index_markdown(
     ]
 
     lines.extend([
-        "## 🧭 저장소별 디렉터리 & 결정사항 바로가기",
+        "## 🧭 프롬프트 계층 · 저장소별 결정사항 · 완전성 감사 바로가기",
         "",
+        f"- 🏛️ **[프롬프트 · 컨텍스트 5계층 인덱스 & 논문 근거 (`PROMPT_HIERARCHY.md`)]({_to_file_uri(target_dir / 'PROMPT_HIERARCHY.md')})**",
         f"- 📑 **[저장소별 결정사항 통합 인덱스 (`DECISIONS_INDEX.md`)]({_to_file_uri(target_dir / 'DECISIONS_INDEX.md')})**",
-        f"- 📂 **[저장소별 분류 폴더 (`by-repo/`)]({_to_file_uri(target_dir / 'by-repo')})** — 저장소마다 `decisions/`, `prompts/PROMPTS.md`, `tasks/`, `design/` 등으로 정리",
+        f"- 🛡️ **[완전성 검증 & 누락 감사 리포트 (`COVERAGE_AUDIT.md`)]({_to_file_uri(target_dir / 'COVERAGE_AUDIT.md')})**",
+        f"- 📂 **[저장소별 L0~L4 분류 폴더 (`by-repo/`)]({_to_file_uri(target_dir / 'by-repo')})** — `00-L0-system-policy` ~ `04-L4-execution-trace` (프롬프트·Git 커밋 포함)",
         "",
     ])
 
@@ -2334,12 +2948,15 @@ def _clean_previous_managed_files(target_dir: Path, manifest_path: Path, clean_a
     by_repo_dir = target_dir / "by-repo"
     if by_repo_dir.is_dir():
         shutil.rmtree(by_repo_dir)
-    dec_index_file = target_dir / "DECISIONS_INDEX.md"
-    if dec_index_file.is_file():
-        dec_index_file.unlink()
+    for managed_md in ("DECISIONS_INDEX.md", "PROMPT_HIERARCHY.md", "COVERAGE_AUDIT.md"):
+        mf = target_dir / managed_md
+        if mf.is_file():
+            mf.unlink()
 
     if clean_all:
         for existing in target_dir.iterdir():
+            if existing.name in {".git", ".gitignore"}:
+                continue
             if existing.is_file():
                 existing.unlink()
             elif existing.is_dir():
@@ -2369,6 +2986,8 @@ def collect_all(  # ---- 12
     include_global: bool = True,
     include_tasks: bool = True,
     clean_all: bool = False,
+    git_snapshot: bool = False,
+    notify: bool = False,
 ) -> tuple[list[CollectedItem], int, Path, Path]:
     """
     역할:
@@ -2387,6 +3006,22 @@ def collect_all(  # ---- 12
     _validate_target_dir(workspace_root, target_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = target_dir / "MANIFEST.json"
+    prev_stats: dict[str, int] = {}
+    if not clean_all and manifest_path.is_file():
+        try:
+            prev_m = json.loads(manifest_path.read_text(encoding="utf-8"))
+            prev_stats = {
+                "total_count": int(prev_m.get("total_count", 0)),
+                "extracted_prompt_count": int(prev_m.get("extracted_prompt_count", 0)),
+                "decision_digest_count": int(prev_m.get("decision_digest_count", 0)),
+            }
+        except Exception:
+            prev_stats = {}
+    existing_prompts: list[PromptRecord] = (
+        load_existing_prompt_records(target_dir / "prompt__EXTRACTED__ALL_PROMPTS_DATASET.jsonl")
+        if (include_global and not clean_all)
+        else []
+    )
     _clean_previous_managed_files(target_dir, manifest_path, clean_all=clean_all)
 
     raw_candidates = scan_workspace(workspace_root, include_tasks=include_tasks)
@@ -2438,22 +3073,46 @@ def collect_all(  # ---- 12
                 size_bytes=stat.st_size,
                 modified_at=datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M"),
                 sha256=compute_sha256(resolved),
+                hierarchy_layer=classify_hierarchy_layer(category, subcategory, display_rel_path),
             )
         )
 
-    # 글로벌 프롬프트 전수 추출 및 Codex 메모리/목표 아카이브 생성
+    # 글로벌 프롬프트 전수 추출 (Append-only 영구 보존) 및 Codex 메모리/목표 아카이브 생성
     prompt_records: list[PromptRecord] = []
+    preserved_prompt_count = 0
     if include_global:
         collected_items.extend(write_codex_memories_goals_archive(target_dir))
-        prompt_records = extract_all_prompt_records()
+        live_prompts = extract_all_prompt_records()
+        prompt_records = extract_all_prompt_records(existing_records=existing_prompts)
+        preserved_prompt_count = max(0, len(prompt_records) - len(live_prompts))
         collected_items.extend(write_extracted_prompt_archives(target_dir, prompt_records))
+
+    for it in collected_items:
+        if not it.hierarchy_layer:
+            it.hierarchy_layer = classify_hierarchy_layer(it.category, it.subcategory, it.display_rel_path)
 
     # 카테고리 우선순위 -> 프로젝트 -> 상대경로 순 정렬
     cat_order = {k: idx for idx, k in enumerate(CATEGORY_META.keys())}
     collected_items.sort(key=lambda x: (cat_order.get(x.category, 99), x.project, x.display_rel_path))
 
-    # 저장소별 디렉터리(by-repo/) 및 결정사항 통합 목차(DECISIONS_INDEX.md) 생성
-    write_by_repo_structure_and_decisions_index(target_dir, workspace_root, collected_items, prompt_records)
+    # 워크스페이스 Git 저장소 커밋 이력 추출 (수동 + AI 커밋)
+    commits_by_repo = extract_git_commit_logs(workspace_root)
+
+    # 저장소별 L0~L4 디렉터리(by-repo/), DECISIONS_INDEX.md, PROMPT_HIERARCHY.md, COVERAGE_AUDIT.md 생성
+    write_by_repo_structure_and_decisions_index(
+        target_dir, workspace_root, collected_items, prompt_records, commits_by_repo=commits_by_repo
+    )
+    write_prompt_hierarchy_markdown(target_dir, collected_items, len(prompt_records), commits_by_repo)
+    _, audit_warnings = generate_coverage_audit_markdown(
+        target_dir=target_dir,
+        workspace_root=workspace_root,
+        items=collected_items,
+        prompt_count=len(prompt_records),
+        preserved_prompt_count=preserved_prompt_count,
+        commits_by_repo=commits_by_repo,
+        prev_stats=prev_stats,
+        include_global=include_global,
+    )
 
     # INDEX.md 및 MANIFEST.json 기록
     index_path = generate_index_markdown(
@@ -2463,19 +3122,39 @@ def collect_all(  # ---- 12
         prompt_count=len(prompt_records),
         include_global=include_global,
     )
+    decision_digest_count = sum(1 for i in collected_items if i.subcategory in DECISION_DIGEST_SUBCATS)
+    total_commits = sum(len(v) for v in commits_by_repo.values())
     manifest_data = {
         "generated_at": datetime.now().isoformat(),
         "workspace_root": str(workspace_root),
         "target_dir": str(target_dir),
         "total_count": len(collected_items),
+        "decision_digest_count": decision_digest_count,
         "extracted_prompt_count": len(prompt_records),
+        "preserved_prompt_count": preserved_prompt_count,
+        "git_commit_count": total_commits,
         "counts_by_category": {
             cat: sum(1 for i in collected_items if i.category == cat)
             for cat in CATEGORY_META
         },
+        "counts_by_hierarchy": {
+            lk: sum(1 for i in collected_items if i.hierarchy_layer == lk)
+            for lk in HIERARCHY_LAYER_META
+        },
+        "audit_warnings": audit_warnings,
         "items": [asdict(i) for i in collected_items],
     }
     manifest_path.write_text(json.dumps(manifest_data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    if git_snapshot:
+        committed = commit_local_git_snapshot(target_dir, len(collected_items), len(prompt_records), total_commits)
+        if committed:
+            print("📸 로컬 Git 스냅샷 커밋 완료 (~/central-docs)")
+        else:
+            print("📦 로컬 Git 스냅샷: 변경 사항 없음 (커밋 생략)")
+
+    if notify and audit_warnings:
+        send_macos_notification("central-docs 감사 경고", "; ".join(audit_warnings))
 
     return collected_items, len(prompt_records), index_path, manifest_path
 
@@ -2628,6 +3307,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="중앙 폴더의 모든 기존 파일을 비우고 처음부터 새로 수집",
     )
+    parser.add_argument(
+        "--git-snapshot",
+        action="store_true",
+        help="수집 완료 후 중앙 폴더(~/central-docs)에 로컬 Git 스냅샷 자동 커밋 (변경 시에만)",
+    )
+    parser.add_argument(
+        "--notify",
+        action="store_true",
+        help="사전 테스트 실패·누락 경고·단조감소 발생 시 macOS 알림 전송",
+    )
     return parser
 
 
@@ -2656,7 +3345,12 @@ def main() -> None:
         return
 
     if not args.skip_test:
-        run_self_tests(verbose=False)
+        try:
+            run_self_tests(verbose=False)
+        except SystemExit as exc:
+            if args.notify and exc.code not in (0, None):
+                send_macos_notification("central-docs 테스트 실패", "사전 검증 테스트가 실패하여 수집을 중단했습니다.")
+            raise
 
     print(f"🔍 스캔 시작 워크스페이스: {workspace_root}")
     if not args.no_global:
@@ -2669,6 +3363,8 @@ def main() -> None:
         include_global=not args.no_global,
         include_tasks=not args.no_tasks,
         clean_all=args.clean_all,
+        git_snapshot=args.git_snapshot,
+        notify=args.notify,
     )
 
     print("📊 [관점별 수집 현황]")
@@ -2689,8 +3385,10 @@ def main() -> None:
 
     print(f"\n✨ 완료! 총 {len(items)}개의 파일이 '{target_dir}' (평탄 + by-repo/ 저장소별 폴더)에 수집되었습니다.")
     print(f"   📑 통합 목차 및 출처 인덱스 : {index_path}")
+    print(f"   🏛️ 프롬프트 계층 & 논문근거 : {target_dir / 'PROMPT_HIERARCHY.md'}")
     print(f"   🧭 저장소별 결정사항 인덱스 : {target_dir / 'DECISIONS_INDEX.md'}")
-    print(f"   📂 저장소별 분류 디렉터리   : {target_dir / 'by-repo'}")
+    print(f"   🛡️ 완전성 · 누락 감사 보고서: {target_dir / 'COVERAGE_AUDIT.md'}")
+    print(f"   📂 저장소별 L0~L4 디렉터리  : {target_dir / 'by-repo'}")
     print(f"   🧾 원본 경로 매핑 매니페스트: {manifest_path}")
 
 
@@ -2758,7 +3456,23 @@ if __name__ == "__main__":  # pragma: no cover
 #   설명: ~/.codex SQLite(읽기 전용 URI) 및 sessions/*.jsonl, ~/.cursor/projects/*/agent-transcripts/*.jsonl에서
 #   설명: Guardian review·시스템 래퍼를 제외한 사용자 프롬프트를 추출해 통합 시계열/JSONL에 병합한다.
 #   관련: CODEX_HOME, CURSOR_HOME, _read_sqlite_readonly()
-# 16 저장소별 by-repo 트리 및 결정사항 통합 인덱스
-#   설명: 평탄 수집본과 별개로 저장소마다 by-repo/<저장소>/{decisions,tasks,prompts/PROMPTS.md,REPO_SUMMARY.md}를 생성하고
-#   설명: 최상위 DECISIONS_INDEX.md에서 ADR·Claude 메모리·플랜·마찰·전역 규칙을 한눈에 연결한다.
-#   관련: _resolve_repo_bucket(), DECISION_DIGEST_SUBCATS, LEGACY_PROJECT_ALIASES
+# 16 저장소별 by-repo L0~L4 트리 및 결정사항 통합 인덱스
+#   설명: 평탄 수집본과 별개로 저장소마다 L0~L4 프롬프트·컨텍스트 계층 폴더와 PROMPTS.md·GIT_LOG.md·REPO_SUMMARY.md를 생성하고
+#   설명: 최상위 DECISIONS_INDEX.md 및 PROMPT_HIERARCHY.md에서 ADR·메모리·플랜·규칙·커밋을 한눈에 연결한다.
+#   관련: _resolve_repo_bucket(), DECISION_DIGEST_SUBCATS, LEGACY_PROJECT_ALIASES, HIERARCHY_LAYER_META
+# 17 5계층 프롬프트·컨텍스트 계층구조 정의
+#   설명: Chip Huyen(AI Engineering, 2025) 및 Wallace(2024)·Packer(2023)·Chen(2025)·Bouzenia(2025)·Mei(2025) 논문에 근거해
+#   설명: 수집 자산을 L0(전역규칙) -> L1(저장소규범/ADR/메모리) -> L2(스킬/훅) -> L3(프롬프트/플랜/태스크) -> L4(실행궤적/커밋)로 분류한다.
+#   관련: HIERARCHY_LAYER_META, HIERARCHY_REFERENCES, classify_hierarchy_layer()
+# 18 Append-only 프롬프트 영구 보존
+#   설명: Claude Code(기본 30일)나 Cursor가 오래된 원본 트랜스크립트를 자동 삭제하더라도 직전 ALL_PROMPTS_DATASET.jsonl을
+#   설명: 선로드해 합집합 병합함으로써 이미 수집된 사용자 프롬프트가 재수집 시 증발하지 않게 보호한다.
+#   관련: load_existing_prompt_records(), extract_all_prompt_records()
+# 19 저장소별 Git 커밋 이력 추출
+#   설명: 워크스페이스 내 모든 독립 Git 저장소의 커밋 해시·일시·작성자·서명자(%G?/%GS)·트레일러를 읽어
+#   설명: 수동 작업과 AI 작업의 최종 변경 궤적을 L4 GIT_LOG.md에 함께 아카이브한다.
+#   관련: extract_git_commit_logs()
+# 20 완전성 검증 및 단조 증가 불변식 감사
+#   설명: 미분류 문서 0건 여부와 직전 MANIFEST 대비 프롬프트/결정 건수 감소 여부를 매 실행마다 검증해
+#   설명: COVERAGE_AUDIT.md에 기록하고 --notify 지정 시 macOS 알림으로 즉시 경고한다.
+#   관련: generate_coverage_audit_markdown(), send_macos_notification()

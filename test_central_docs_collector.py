@@ -16,6 +16,7 @@ import ast
 import importlib.util
 import json
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import unicodedata
@@ -943,19 +944,25 @@ class TestFullCoverageEdgeCasesAndCLI(unittest.TestCase):
         self.assertIn("dev-tools/dev-toolchain", dec_idx)
         self.assertIn("coralstay-repo-ownership.md", dec_idx)
 
-        # langtoolchain Claude 메모리가 by-repo/dev-tools/dev-toolchain/decisions/로 자동 귀속되었는지 확인
-        dt_dec_dir = self.target / "by-repo" / "dev-tools" / "dev-toolchain" / "decisions"
+        # langtoolchain Claude 메모리가 L1(01-L1-repo-context/decisions/)로 자동 귀속되었는지 확인
+        dt_dec_dir = self.target / "by-repo" / "dev-tools" / "dev-toolchain" / "01-L1-repo-context" / "decisions"
         self.assertTrue(dt_dec_dir.is_dir())
         dt_dec_names = [p.name for p in dt_dec_dir.iterdir()]
         self.assertTrue(any("decision-1" in n for n in dt_dec_names))
         self.assertTrue(any("MEMORY.md" in n for n in dt_dec_names))
-        # 태스크는 tasks/로 분리되고 decisions/에는 섞이지 않아야 함
-        self.assertTrue((self.target / "by-repo" / "dev-tools" / "dev-toolchain" / "tasks").is_dir())
-        # 저장소별 프롬프트 모음 PROMPTS.md 생성 검증
-        dt_prompts = (self.target / "by-repo" / "dev-tools" / "dev-toolchain" / "prompts" / "PROMPTS.md").read_text(encoding="utf-8")
+        # 태스크는 L3 tasks/로 분리되고 decisions/에는 섞이지 않아야 함
+        self.assertTrue((self.target / "by-repo" / "dev-tools" / "dev-toolchain" / "03-L3-intent-prompts" / "tasks").is_dir())
+        # 저장소별 프롬프트 모음 L3 PROMPTS.md 생성 검증
+        dt_prompts = (self.target / "by-repo" / "dev-tools" / "dev-toolchain" / "03-L3-intent-prompts" / "PROMPTS.md").read_text(encoding="utf-8")
         self.assertIn("코덱스 실전 프롬프트", dt_prompts)
-        upkeep_prompts = (self.target / "by-repo" / "upkeep" / "prompts" / "PROMPTS.md").read_text(encoding="utf-8")
+        upkeep_prompts = (self.target / "by-repo" / "upkeep" / "03-L3-intent-prompts" / "PROMPTS.md").read_text(encoding="utf-8")
         self.assertIn("코덱스 롤아웃 프롬프트", upkeep_prompts)
+        # PROMPT_HIERARCHY.md 및 COVERAGE_AUDIT.md 생성 검증
+        hierarchy_md = (self.target / "PROMPT_HIERARCHY.md").read_text(encoding="utf-8")
+        self.assertIn("Chip Huyen", hierarchy_md)
+        self.assertIn("2404.13208", hierarchy_md)
+        audit_md = (self.target / "COVERAGE_AUDIT.md").read_text(encoding="utf-8")
+        self.assertIn("PASS", audit_md)
         # Codex 메모리·목표 마크다운 내용 검증
         codex_mem_md = (self.target / "decision__EXTRACTED__CODEX_MEMORIES_GOALS.md").read_text(encoding="utf-8")
         self.assertIn("핵심 기억 내용", codex_mem_md)
@@ -964,6 +971,69 @@ class TestFullCoverageEdgeCasesAndCLI(unittest.TestCase):
         cc_md = (self.target / "prompt__EXTRACTED__CODEX_CURSOR_PROMPTS.md").read_text(encoding="utf-8")
         self.assertIn("커서 단축키 알려줘", cc_md)
         self.assertTrue(index_path.is_file())
+
+    def test_append_only_prompts_git_log_workspace_tsv_and_local_git_snapshot(self) -> None:
+        # 1) 워크스페이스 Git 저장소 + workspace/*.tsv + 내부 심링크 준비
+        repo_dir = self.ws / "dev-tools" / "dev-toolchain"
+        self._touch(repo_dir, "workspace/repos.tsv", "dev-tools/dev-toolchain\tgit@example:dt.git\n")
+        self._touch(self.ws, ".github-profile/README.md", "# Profile README\n")
+        (self.ws / "README.md").symlink_to(".github-profile/README.md")
+
+        subprocess.run(["git", "-C", str(repo_dir), "init", "-b", "main"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo_dir), "add", "-A"], check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-C", str(repo_dir), "-c", "commit.gpgsign=false", "-c", "user.name=tester", "-c", "user.email=t@local", "commit", "-m", "feat: manual trace commit"],
+            check=True,
+            capture_output=True,
+        )
+
+        # 2) 1차 수집: Claude 프롬프트 1건 생성 + --git-snapshot 커밋
+        mock_claude = self.root / ".claude_v3"
+        hist_file = self._touch(
+            mock_claude,
+            "history.jsonl",
+            json.dumps({"display": "사라질 원본 프롬프트 보존 테스트", "timestamp": 1791774636000, "project": str(repo_dir), "sessionId": "s-ttl"}, ensure_ascii=False) + "\n",
+        )
+        empty_dir = self.root / ".empty_v3"
+        empty_dir.mkdir(exist_ok=True)
+
+        with mock.patch.object(collector, "CLAUDE_HOME", mock_claude), \
+             mock.patch.object(collector, "GEMINI_HOME", empty_dir), \
+             mock.patch.object(collector, "CODEX_HOME", empty_dir), \
+             mock.patch.object(collector, "CURSOR_HOME", empty_dir):
+            items1, pcount1, _, _ = collector.collect_all(
+                workspace_root=self.ws,
+                target_dir=self.target,
+                include_global=True,
+                git_snapshot=True,
+            )
+
+        self.assertEqual(pcount1, 1)
+        self.assertTrue(any(i.subcategory == "workspace-manifest" for i in items1))
+        self.assertTrue(any(i.project == ".github-profile" for i in items1))
+        git_log_md = (self.target / "by-repo" / "dev-tools" / "dev-toolchain" / "04-L4-execution-trace" / "GIT_LOG.md").read_text(encoding="utf-8")
+        self.assertIn("feat: manual trace commit", git_log_md)
+        self.assertTrue((self.target / ".git").is_dir())
+
+        # 3) 원본 Claude history.jsonl 삭제 시뮬레이션 (30일 TTL 만료) 후 2차 수집
+        hist_file.unlink()
+        with mock.patch.object(collector, "CLAUDE_HOME", mock_claude), \
+             mock.patch.object(collector, "GEMINI_HOME", empty_dir), \
+             mock.patch.object(collector, "CODEX_HOME", empty_dir), \
+             mock.patch.object(collector, "CURSOR_HOME", empty_dir):
+            _, pcount2, _, manifest_path = collector.collect_all(
+                workspace_root=self.ws,
+                target_dir=self.target,
+                include_global=True,
+                git_snapshot=True,
+            )
+
+        # 원본이 사라져도 Append-only 병합으로 프롬프트 1건 영구 보존!
+        self.assertEqual(pcount2, 1)
+        mdata = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.assertEqual(mdata["preserved_prompt_count"], 1)
+        self.assertEqual(mdata["audit_warnings"], [])
+        self.assertTrue((self.target / ".git").is_dir())
 
 
 if __name__ == "__main__":

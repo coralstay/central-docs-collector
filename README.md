@@ -1,24 +1,34 @@
 # central-docs-collector
 
-소프트웨어 구현·설계·운영·보안 관점의 모든 결정사항(MD 및 비-MD 설정 파일)과 AI 에이전트(**Claude Code · Antigravity/Gemini · Codex · Cursor**)의 지침·전역 규칙·스킬·커맨드·훅·메모리·플랜·프롬프트 기록을 중앙 폴더(`~/central-docs`)에 수집하는 단일 파일 CLI 도구입니다.
+`~/githubs`(및 형제 `~/github-gardenning`) 워크스페이스의 설계·운영·보안·의사결정 문서·Git 커밋 이력과
+4대 글로벌 AI 경로(`~/.claude`, `~/.gemini`, `~/.codex`, `~/.cursor`)의 전역 규칙·메모리·플랜·스킬·훅·프롬프트 기록을
+[`~/central-docs`](file:///Users/flynn_macpro/central-docs)에 **평탄 사본 + L0~L4 프롬프트 계층 기반 `by-repo/<저장소>/` 트리**로 통합 수집하는 단일 Python CLI입니다.
 
-수집 결과는 기존 평탄(flat) 사본과 함께 **저장소별 디렉터리(`by-repo/<저장소>/{decisions,prompts/PROMPTS.md,tasks,...}`)**, **저장소별 결정사항 통합 목차(`DECISIONS_INDEX.md`)**, **통합 인덱스(`INDEX.md`, `MANIFEST.json`)**로 자동 생성됩니다.
+## 주요 산출물 (`~/central-docs/`)
+
+- **`PROMPT_HIERARCHY.md`** — L0~L4 프롬프트·컨텍스트 5계층 구조 현황 및 Chip Huyen(*AI Engineering*, 2025)·핵심 논문 근거
+- **`DECISIONS_INDEX.md`** — 저장소별 ADR·Claude 메모리·플랜·마찰·전역규칙·프롬프트·Git 커밋 통합 인덱스
+- **`COVERAGE_AUDIT.md`** — 워크스페이스 누락 감사(미분류 문서 0건 확인) 및 단조 증가 불변식 검증 보고서
+- **`by-repo/<저장소>/`** — 저장소별 5계층 트리 (`00-L0-system-policy/` ~ `04-L4-execution-trace/`, `PROMPTS.md`, `GIT_LOG.md`, `REPO_SUMMARY.md`)
+- **`INDEX.md` / `MANIFEST.json`** — 전체 6대 관점 마스터 인덱스 및 SHA-256 매니페스트
+- **`prompt__EXTRACTED__*` (5종) + `decision__EXTRACTED__CODEX_MEMORIES_GOALS.md`** — 4대 AI 도구 Append-only 영구 보존 프롬프트 & Codex 메모리/목표 아카이브
 
 ## 빠른 실행
 
 ```bash
-# 전체 수집 실행 (사전 단위 테스트 자동 수행)
+# 전체 수집 실행 (사전 검증 테스트 25건 자동 통과 후 수집)
 central-docs
-# 또는
-python3 ./central-docs-collector.py
 
-# 단위 및 통합 테스트만 단독 실행
+# launchd / 주기 실행용: 로컬 Git 스냅샷 자동 커밋 + 경고 시 macOS 알림
+central-docs --git-snapshot --notify
+
+# 단위·통합·AST 정합성 테스트만 단독 실행
 central-docs --test
 
-# 키워드 검색 (수집된 문서 + Claude/Antigravity/Codex/Cursor 프롬프트 본문 통합 검색)
-central-docs -f "eBPF"
+# 수집된 문서 경로 및 4대 AI 프롬프트 본문 통합 검색 (읽기 전용)
+central-docs -f "PostgreSQL"
 ```
 
-## 라이선스
+## License
 
-[GNU AGPL-3.0-only](./LICENSE)
+GNU AGPL-3.0-only (see [LICENSE](LICENSE))
