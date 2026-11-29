@@ -975,6 +975,17 @@ class TestFullCoverageEdgeCasesAndCLI(unittest.TestCase):
         for ldir, _, _, _ in collector.HIERARCHY_LAYER_META.values():
             self.assertTrue((self.target / "prompt-hierarchy" / ldir / "LAYER_SPEC.md").is_file())
             self.assertTrue((self.target / "prompt-hierarchy" / ldir / "LAYER_INDEX.md").is_file())
+        # 각 레이어 폴더에 실물 파일이 정확히 배치되었는지 검증
+        l0_files = list((self.target / "prompt-hierarchy" / "00-L0-system-policy" / "files").iterdir())
+        self.assertTrue(any("coralstay-repo-ownership.md" in f.name for f in l0_files))
+        l1_decs = list((self.target / "prompt-hierarchy" / "01-L1-repo-context" / "decisions").iterdir())
+        self.assertTrue(any("decision-1" in f.name for f in l1_decs))
+        l2_files = list((self.target / "prompt-hierarchy" / "02-L2-skills-tools" / "files").iterdir())
+        self.assertTrue(any("SKILL.md" in f.name for f in l2_files))
+        self.assertTrue((self.target / "prompt-hierarchy" / "03-L3-intent-prompts" / "prompts" / "prompt__EXTRACTED__ALL_PROMPTS_TIMELINE.md").is_file())
+        self.assertTrue((self.target / "prompt-hierarchy" / "03-L3-intent-prompts" / "tasks").is_dir())
+        self.assertTrue((self.target / "prompt-hierarchy" / "04-L4-execution-trace" / "logs" / "COVERAGE_AUDIT.md").is_file())
+        self.assertEqual(collector.classify_hierarchy_layer("agent", "antigravity-config"), "L0-system-policy")
         # Codex 메모리·목표 마크다운 내용 검증
         codex_mem_md = (self.target / "decision__EXTRACTED__CODEX_MEMORIES_GOALS.md").read_text(encoding="utf-8")
         self.assertIn("핵심 기억 내용", codex_mem_md)

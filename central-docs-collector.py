@@ -209,7 +209,8 @@
 # │ load_existing_prompt_records(path) -> list  │ 기존 JSONL 프롬프트 로드 (원본 TTL 삭제 대비 영구 보존)   │
 # │ extract_git_commit_logs(ws_root) -> dict    │ 워크스페이스 전체 Git 저장소의 수동/AI 커밋 이력 추출     │
 # │ write_by_repo_structure_and_decisions_index │ L0~L4 by-repo/ 트리·GIT_LOG·DECISIONS_INDEX.md 생성       │
-# │ write_references_directory(target_dir)      │ references/ 디렉터리(Chip Huyen·논문 링크) 생성·보존      │
+# │ _link_or_copy(src, dst) -> None             │ 동일 파일시스템 하드링크(실패 시 copy2)로 레이어 파일 배치│
+# │ write_references_directory(target_dir)      │ references/ 디렉터리(저작권 준수·Chip Huyen·논문) 생성    │
 # │ write_prompt_hierarchy_directory(...)       │ prompt-hierarchy/ 5계층(SPEC·INDEX·템플릿) 디렉터리 생성  │
 # │ write_prompt_hierarchy_markdown(...) ->Path │ L0~L4 프롬프트 계층 인덱스 및 논문 근거 문서 생성         │
 # │ generate_coverage_audit_markdown(...)       │ 누락 감사 리포트(COVERAGE_AUDIT.md) 및 단조증가 검증      │
@@ -2339,7 +2340,8 @@ def classify_hierarchy_layer(category: str, subcategory: str, display_rel_path: 
         수집 항목의 관점(category)·세부분류(subcategory)를 L0~L4 프롬프트·컨텍스트 계층 코드로 매핑합니다.
     """
     l0_subcats = {
-        "antigravity-global-rule", "global-claude-doc", "global-claude-config",
+        "antigravity-global-rule", "antigravity-config", "antigravity-settings",
+        "global-claude-doc", "global-claude-config",
         "agent-rule", "cursor-project-rule", "security-policy", "ci-workflow",
         "repo-governance", "slo-spec", "hook-config-watch", "collector-script", "ops-config",
     }
@@ -2687,6 +2689,23 @@ def write_by_repo_structure_and_decisions_index(  # ---- 16
 
 
 
+def _link_or_copy(src: Path, dst: Path) -> None:
+    """
+    역할:
+        중앙 저장소 내부 계층 디렉터리(`prompt-hierarchy/` 등)에 실물 파일을 배치할 때
+        동일 파일시스템이면 하드링크(`os.link`)로 디스크 중복을 0으로 유지하고, 실패 시 `shutil.copy2`로 폴백합니다.
+    """
+    if not src.is_file():
+        return
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists() or dst.is_symlink():
+        dst.unlink()
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
 def write_references_directory(target_dir: Path) -> Path:
     """
     역할:
@@ -2740,52 +2759,51 @@ def write_references_directory(target_dir: Path) -> Path:
             ch_lines.append("")
     (ref_dir / "chip-huyen-ai-engineering.md").write_text("\n".join(ch_lines), encoding="utf-8")
 
-    # 2) prompt-hierarchy-papers.md
-    pdfs_dir = ref_dir / "papers" / "pdfs"
+    # 2) prompt-hierarchy-papers.md (저작권 준수: 원문 PDF/HTML 사본 미포함, 원문 링크 + 라이선스 + 자기 말 읽기 노트)
     notes_dir = ref_dir / "papers" / "notes"
     bib_file = ref_dir / "papers" / "BIBLIOGRAPHY.bib"
-    pdf_files = sorted(pdfs_dir.glob("*.pdf")) if pdfs_dir.is_dir() else []
     note_files = sorted(notes_dir.glob("*.md")) if notes_dir.is_dir() else []
+    license_map = {
+        "oreilly.com": "All Rights Reserved (O'Reilly)",
+        "2404.13208": "arXiv nonexclusive-distrib 1.0",
+        "2307.03172": "arXiv nonexclusive-distrib 1.0",
+        "2310.08560": "CC BY 4.0",
+        "2406.06608": "CC BY 4.0",
+        "2503.02400": "CC BY 4.0",
+        "2506.18824": "CC BY 4.0",
+        "2507.13334": "arXiv nonexclusive-distrib 1.0",
+        "anthropic.com": "All Rights Reserved (Anthropic)",
+    }
 
     pp_lines: list[str] = [
         "# 🎓 프롬프트 · 컨텍스트 계층구조 핵심 논문 & 엔지니어링 문헌",
         "",
         f"- **최종 갱신**: `{now_str}`",
+        "- **저작권 원칙**: `coralstay-software-factory/design/참고-노트/README.md` 기준 준수 — **원문 PDF·HTML·초록 전문 사본을 보관하지 않고**, 원문 URL 링크·정확한 라이선스·자기 말로 쓴 한국어 읽기 노트만 보관합니다.",
         f"- **상위 목차**: [`references/README.md`](./README.md) · [`chip-huyen-ai-engineering.md`](./chip-huyen-ai-engineering.md)",
     ]
     if bib_file.is_file():
-        pp_lines.append(f"- **공식 BibTeX 모음**: [`papers/BIBLIOGRAPHY.bib`]({_to_file_uri(bib_file)})")
+        pp_lines.append(f"- **공식 BibTeX 서지 메타데이터**: [`papers/BIBLIOGRAPHY.bib`]({_to_file_uri(bib_file)})")
     pp_lines.extend([
         "",
-        "## 핵심 논문 및 가이드 목록 (원문 + 로컬 PDF · 한글 정리 노트)",
+        "## 핵심 논문 및 가이드 목록 (원문 링크 · 라이선스 · 자기 말 읽기 노트)",
         "",
-        "| # | 저자 / 연도 | 논문 · 문헌 (원문) | 로컬 PDF · 정리 노트 | 핵심 근거 및 본 아카이브(`L0`~`L4`) 반영 지점 |",
-        "| :-: | :--- | :--- | :--- | :--- |",
+        "| # | 저자 / 연도 | 논문 · 문헌 (원문 링크) | 라이선스 | 읽기 노트 | 핵심 근거 및 본 아카이브(`L0`~`L4`) 반영 지점 |",
+        "| :-: | :--- | :--- | :--- | :--- | :--- |",
     ])
     for idx, (author, title, url, summary) in enumerate(HIERARCHY_REFERENCES, start=1):
-        local_links: list[str] = []
-        arxiv_m = re.search(r"(\d{4}\.\d{4,5})", url)
-        if arxiv_m:
-            aid = arxiv_m.group(1)
-            for pf in pdf_files:
-                if aid in pf.name:
-                    local_links.append(f"[PDF ({format_size(pf.stat().st_size)})]({_to_file_uri(pf)})")
-                    break
-        elif "anthropic.com" in url:
-            ag = ref_dir / "guides" / "anthropic-effective-context-engineering.md"
-            if ag.is_file():
-                local_links.append(f"[전문 MD]({_to_file_uri(ag)})")
-        elif "oreilly.com" in url:
-            cs = ref_dir / "chip-huyen" / "aie-book-chapter-summaries.md"
-            if cs.is_file():
-                local_links.append(f"[공식 요약]({_to_file_uri(cs)})")
+        lic_label = "확인 필요"
+        for key, val in license_map.items():
+            if key in url:
+                lic_label = val
+                break
+        note_col = "-"
         prefix = f"{idx:02d}-"
         for nf in note_files:
             if nf.name.startswith(prefix):
-                local_links.append(f"[정리 노트]({_to_file_uri(nf)})")
+                note_col = f"[읽기 노트]({_to_file_uri(nf)})"
                 break
-        local_col = " · ".join(local_links) if local_links else "-"
-        pp_lines.append(f"| {idx:02d} | **{author}** | [{title}]({url}) | {local_col} | {summary} |")
+        pp_lines.append(f"| {idx:02d} | **{author}** | [{title}]({url}) | `{lic_label}` | {note_col} | {summary} |")
     pp_lines.append("")
     (ref_dir / "prompt-hierarchy-papers.md").write_text("\n".join(pp_lines), encoding="utf-8")
 
@@ -2798,14 +2816,15 @@ def write_references_directory(target_dir: Path) -> Path:
         "# 📖 Central Docs 레퍼런스 라이브러리 (`references/`)",
         "",
         f"- **최종 갱신**: `{now_str}`",
-        "- **보존 정책**: 자동 생성 목차 3종은 매 수집마다 최신화되며, 하위 로컬 자료(`papers/`, `chip-huyen/`, `guides/`) 및 직접 추가하신 커스텀 파일은 재수집(`launchd` 포함) 시 삭제되지 않고 보존됩니다.",
+        "- **저작권 원칙**: 원문 PDF · 원문 HTML · 원문 초록 전문 사본은 저장소에 두지 않습니다. 공식 원문 링크, 서지 메타데이터(`BIBLIOGRAPHY.bib`), 자기 말로 요약한 한국어 읽기 노트만 보관합니다.",
+        "- **보존 정책**: 자동 생성 목차 3종은 매 수집마다 최신화되며, `papers/notes/` 및 직접 추가하신 커스텀 노트는 재수집(`launchd`·`--clean-all` 포함) 시 삭제되지 않고 보존됩니다.",
         "",
         "## 1. 마스터 레퍼런스 목차",
         "",
         "| 파일 | 설명 |",
         "| :--- | :--- |",
-        f"| [`chip-huyen-ai-engineering.md`]({_to_file_uri(ref_dir / 'chip-huyen-ai-engineering.md')}) | Chip Huyen *AI Engineering*(2025) 공식 도서·GitHub(`aie-book`)·블로그·Ch.5 추천 도구 링크 15종 및 Ch.5–6 요약 |",
-        f"| [`prompt-hierarchy-papers.md`]({_to_file_uri(ref_dir / 'prompt-hierarchy-papers.md')}) | 9종 핵심 문헌 요약표 + arXiv 원문 PDF 7편 · 한글 상세 정리 노트 9편 직링크 |",
+        f"| [`chip-huyen-ai-engineering.md`]({_to_file_uri(ref_dir / 'chip-huyen-ai-engineering.md')}) | Chip Huyen *AI Engineering*(2025) 공식 도서·GitHub(`aie-book`)·블로그·Ch.5 추천 도구 링크 15종 및 자기 말 Ch.5–6 요약 |",
+        f"| [`prompt-hierarchy-papers.md`]({_to_file_uri(ref_dir / 'prompt-hierarchy-papers.md')}) | 9종 핵심 문헌 요약표 · 정확한 라이선스 표기 · 원문 링크 · 자기 말 한글 읽기 노트 9편 직링크 |",
         "",
         "## 2. 연결된 프롬프트 계층 디렉터리",
         "",
@@ -2814,23 +2833,17 @@ def write_references_directory(target_dir: Path) -> Path:
         "",
     ]
 
-    for sec_title, sub_path in (
-        ("## 3. 다운로드된 arXiv 논문 PDF (`papers/pdfs/`)", pdfs_dir),
-        ("## 4. 핵심 문헌별 상세 한글 정리 노트 (`papers/notes/`)", notes_dir),
-        ("## 5. Chip Huyen 공식 GitHub · 블로그 아카이브 (`chip-huyen/`)", ref_dir / "chip-huyen"),
-        ("## 6. 엔지니어링 가이드 아카이브 (`guides/`)", ref_dir / "guides"),
-    ):
-        if sub_path.is_dir():
-            sub_files = sorted(p for p in sub_path.iterdir() if p.is_file() and not p.name.startswith("."))
-            if sub_files:
-                rm_lines.extend([sec_title, "", "| 파일 | 크기 | 바로가기 |", "| :--- | ---: | :--- |"])
-                for sf in sub_files:
-                    rm_lines.append(f"| `{sf.name}` | {format_size(sf.stat().st_size)} | [열기]({_to_file_uri(sf)}) |")
-                rm_lines.append("")
+    if notes_dir.is_dir():
+        note_list = sorted(p for p in notes_dir.iterdir() if p.is_file() and not p.name.startswith("."))
+        if note_list:
+            rm_lines.extend(["## 3. 핵심 문헌별 자기 말 읽기 노트 (`papers/notes/`)", "", "| 파일 | 크기 | 바로가기 |", "| :--- | ---: | :--- |"])
+            for nf in note_list:
+                rm_lines.append(f"| `{nf.name}` | {format_size(nf.stat().st_size)} | [열기]({_to_file_uri(nf)}) |")
+            rm_lines.append("")
 
     if bib_file.is_file():
         rm_lines.extend([
-            "## 7. 인용 메타데이터",
+            "## 4. 서지 인용 메타데이터",
             "",
             f"- 🧾 [`papers/BIBLIOGRAPHY.bib`]({_to_file_uri(bib_file)}) ({format_size(bib_file.stat().st_size)})",
             "",
@@ -2886,6 +2899,11 @@ def write_prompt_hierarchy_directory(
         "| :--- | :--- | :--- | ---: | :--- |",
     ]
 
+    l1_decision_subcats = {
+        "backlog-decision", "decision-index", "architecture-decision", "adr",
+        "lesson-learned", "claude-project-memory", "codex-memory-goal",
+    }
+
     for lk, (ldir, ltitle, ldesc, lbasis) in HIERARCHY_LAYER_META.items():
         layer_path = ph_dir / ldir
         layer_path.mkdir(parents=True, exist_ok=True)
@@ -2898,6 +2916,57 @@ def write_prompt_hierarchy_directory(
             key=lambda x: (x.project, x.subcategory, x.display_rel_path),
         )
 
+        # 실물 파일 전수 배치 (하드링크 우선, 실패 시 copy2)
+        placed_map: dict[str, Path] = {}
+        for it in layer_items:
+            src_flat = target_dir / it.flat_filename
+            if not src_flat.is_file():
+                continue
+            if lk == "L0-system-policy":
+                sub_folder = "files"
+            elif lk == "L1-repo-context":
+                sub_folder = "decisions" if it.subcategory in l1_decision_subcats else "docs"
+            elif lk == "L2-skills-tools":
+                sub_folder = "files"
+            elif lk == "L3-intent-prompts":
+                if it.category == "prompt":
+                    sub_folder = "prompts"
+                elif it.subcategory == "backlog-task":
+                    sub_folder = "tasks"
+                else:
+                    sub_folder = "plans"
+            else:
+                sub_folder = "logs"
+            dst_file = layer_path / sub_folder / it.flat_filename
+            _link_or_copy(src_flat, dst_file)
+            placed_map[it.flat_filename] = dst_file
+
+        # L3: 저장소별 PROMPTS.md도 prompt-hierarchy/03-L3-intent-prompts/prompts/by-repo/에 실물 배치
+        placed_repo_prompts: list[tuple[str, Path]] = []
+        if lk == "L3-intent-prompts":
+            by_repo_root = target_dir / "by-repo"
+            if by_repo_root.is_dir():
+                for pmd in sorted(by_repo_root.rglob("PROMPTS.md")):
+                    rel_bucket = pmd.parent.parent.relative_to(by_repo_root).as_posix()
+                    slug = rel_bucket.replace("/", "__")
+                    dst_pmd = layer_path / "prompts" / "by-repo" / f"{slug}__PROMPTS.md"
+                    _link_or_copy(pmd, dst_pmd)
+                    placed_repo_prompts.append((rel_bucket, dst_pmd))
+
+        # L4: 저장소별 GIT_LOG.md 및 COVERAGE_AUDIT.md도 04-L4-execution-trace/{commits,logs}/에 실물 배치
+        placed_repo_commits: list[tuple[str, int, Path]] = []
+        if lk == "L4-execution-trace":
+            for repo_key, clist in sorted(commits_by_repo.items()):
+                src_glog = target_dir / "by-repo" / repo_key / ldir / "GIT_LOG.md"
+                if src_glog.is_file():
+                    slug = repo_key.replace("/", "__")
+                    dst_glog = layer_path / "commits" / f"{slug}__GIT_LOG.md"
+                    _link_or_copy(src_glog, dst_glog)
+                    placed_repo_commits.append((repo_key, len(clist), dst_glog))
+            audit_src = target_dir / "COVERAGE_AUDIT.md"
+            if audit_src.is_file():
+                _link_or_copy(audit_src, layer_path / "logs" / "COVERAGE_AUDIT.md")
+
         # LAYER_SPEC.md (규약 + 충돌해소 + 재사용 작성 템플릿)
         spec_lines = [
             f"# {ltitle}",
@@ -2909,7 +2978,7 @@ def write_prompt_hierarchy_directory(
             f"- **컨텍스트 배치 원칙**: {spec['placement_rule']}",
             f"- **표준 저장 경로**: {spec['storage_paths']}",
             f"- **문헌 근거**: {lbasis}",
-            f"- **전체 자산 목록**: [`LAYER_INDEX.md`](./LAYER_INDEX.md) ({len(layer_items):,}개)",
+            f"- **배치된 실물 파일 목록**: [`LAYER_INDEX.md`](./LAYER_INDEX.md) ({len(placed_map):,}개)",
             "",
             "---",
             "",
@@ -2922,55 +2991,61 @@ def write_prompt_hierarchy_directory(
         ]
         (layer_path / "LAYER_SPEC.md").write_text("\n".join(spec_lines), encoding="utf-8")
 
-        # LAYER_INDEX.md (해당 계층 전 저장소 통합 목록)
+        # LAYER_INDEX.md (해당 계층 전 저장소 통합 목록 + 레이어 내 실물 사본 링크)
         idx_lines = [
             f"# 📑 `{ldir}` 전 저장소 통합 자산 인덱스",
             "",
             f"- **갱신 일시**: `{now_str}`",
             f"- **규약 및 템플릿**: [`LAYER_SPEC.md`](./LAYER_SPEC.md)",
-            f"- **총 수집 파일**: **{len(layer_items):,}개**",
+            f"- **배치된 실물 파일**: **{len(placed_map):,}개**",
             "",
         ]
         if lk == "L3-intent-prompts":
             idx_lines.extend([
-                "## 💬 4대 AI 도구 영구 보존 프롬프트 아카이브 (Append-only)",
+                "## 💬 4대 AI 도구 영구 보존 프롬프트 아카이브 (`prompts/` 실물 배치)",
                 "",
-                f"- **총 고유 프롬프트**: **{len(prompt_records):,}건**",
-                f"- 🕒 [전체 시계열 통합본 (`ALL_PROMPTS_TIMELINE.md`)]({_to_file_uri(target_dir / 'prompt__EXTRACTED__ALL_PROMPTS_TIMELINE.md')})",
-                f"- 🤖 [Claude Code 프로젝트별]({_to_file_uri(target_dir / 'prompt__EXTRACTED__CLAUDE_PROMPTS_BY_PROJECT.md')})",
-                f"- 🚀 [Antigravity & Gemini 세션별]({_to_file_uri(target_dir / 'prompt__EXTRACTED__ANTIGRAVITY_GEMINI_PROMPTS.md')})",
-                f"- 🧭 [Codex & Cursor 모음]({_to_file_uri(target_dir / 'prompt__EXTRACTED__CODEX_CURSOR_PROMPTS.md')})",
-                f"- 🧾 [정규화 JSONL 데이터셋]({_to_file_uri(target_dir / 'prompt__EXTRACTED__ALL_PROMPTS_DATASET.jsonl')})",
+                f"- **총 고유 프롬프트**: **{len(prompt_records):,}건** (저장소별 `PROMPTS.md` **{len(placed_repo_prompts)}개** 포함)",
+                f"- 🕒 [전체 시계열 통합본 (`prompts/prompt__EXTRACTED__ALL_PROMPTS_TIMELINE.md`)]({_to_file_uri(layer_path / 'prompts' / 'prompt__EXTRACTED__ALL_PROMPTS_TIMELINE.md')})",
+                f"- 🤖 [Claude Code 프로젝트별]({_to_file_uri(layer_path / 'prompts' / 'prompt__EXTRACTED__CLAUDE_PROMPTS_BY_PROJECT.md')})",
+                f"- 🚀 [Antigravity & Gemini 세션별]({_to_file_uri(layer_path / 'prompts' / 'prompt__EXTRACTED__ANTIGRAVITY_GEMINI_PROMPTS.md')})",
+                f"- 🧭 [Codex & Cursor 모음]({_to_file_uri(layer_path / 'prompts' / 'prompt__EXTRACTED__CODEX_CURSOR_PROMPTS.md')})",
+                f"- 🧾 [정규화 JSONL 데이터셋]({_to_file_uri(layer_path / 'prompts' / 'prompt__EXTRACTED__ALL_PROMPTS_DATASET.jsonl')})",
                 "",
             ])
+            if placed_repo_prompts:
+                idx_lines.extend(["### 저장소별 프롬프트 모음 (`prompts/by-repo/`)", ""])
+                for b_name, p_path in placed_repo_prompts:
+                    idx_lines.append(f"- `{b_name}`: [`{p_path.name}`]({_to_file_uri(p_path)})")
+                idx_lines.append("")
         elif lk == "L4-execution-trace":
             idx_lines.extend([
-                "## 🔎 저장소별 Git 커밋 이력 (`GIT_LOG.md`) & 완전성 감사",
+                "## 🔎 저장소별 Git 커밋 이력 (`commits/`) & 완전성 감사 (`logs/`)",
                 "",
-                f"- 🛡️ **[완전성 · 누락 감사 리포트 (`COVERAGE_AUDIT.md`)]({_to_file_uri(target_dir / 'COVERAGE_AUDIT.md')})**",
-                f"- **총 추출 커밋**: **{total_commits:,}건** (**{len(commits_by_repo)}개** Git 저장소)",
+                f"- 🛡️ **[완전성 · 누락 감사 리포트 (`logs/COVERAGE_AUDIT.md`)]({_to_file_uri(layer_path / 'logs' / 'COVERAGE_AUDIT.md')})**",
+                f"- **총 추출 커밋**: **{total_commits:,}건** (**{len(placed_repo_commits)}개** Git 저장소)",
                 "",
-                "| 저장소 | 커밋 수 | `GIT_LOG.md` 바로가기 |",
+                "| 저장소 | 커밋 수 | 레이어 내 `GIT_LOG.md` |",
                 "| :--- | ---: | :--- |",
             ])
-            for repo_key, clist in sorted(commits_by_repo.items()):
-                g_uri = _to_file_uri(target_dir / "by-repo" / repo_key / ldir / "GIT_LOG.md")
-                idx_lines.append(f"| `{_escape_md_table(repo_key)}` | {len(clist):,} | [`GIT_LOG.md`]({g_uri}) |")
+            for repo_key, c_cnt, g_path in placed_repo_commits:
+                idx_lines.append(f"| `{_escape_md_table(repo_key)}` | {c_cnt:,} | [`{g_path.name}`]({_to_file_uri(g_path)}) |")
             idx_lines.append("")
 
-        idx_lines.extend(["## 📂 수집 파일 상세 목록", ""])
+        idx_lines.extend(["## 📂 레이어 배치 실물 파일 상세 목록", ""])
         if not layer_items:
             idx_lines.append("- _수집된 파일이 없습니다._")
         else:
             idx_lines.extend([
-                "| 프로젝트 / 출처 | 세부 분류 | 원본 경로 | 중앙 사본 | 수정일 |",
+                "| 프로젝트 / 출처 | 세부 분류 | 원본 경로 | 레이어 실물 파일 | 수정일 |",
                 "| :--- | :--- | :--- | :--- | :--- |",
             ])
             for it in layer_items:
+                placed_path = placed_map.get(it.flat_filename, target_dir / it.flat_filename)
+                rel_placed = placed_path.relative_to(layer_path).as_posix() if placed_path.is_relative_to(layer_path) else it.flat_filename
                 idx_lines.append(
                     f"| `{_escape_md_table(it.project)}` | `{it.subcategory}` | "
                     f"[`{_escape_md_table(it.display_rel_path)}`]({_to_file_uri(it.source_path)}) | "
-                    f"[`{_escape_md_table(it.flat_filename)}`]({_to_file_uri(target_dir / it.flat_filename)}) | {it.modified_at} |"
+                    f"[`{_escape_md_table(rel_placed)}`]({_to_file_uri(placed_path)}) | {it.modified_at} |"
                 )
         idx_lines.append("")
         (layer_path / "LAYER_INDEX.md").write_text("\n".join(idx_lines), encoding="utf-8")
@@ -3589,13 +3664,10 @@ def collect_all(  # ---- 12
     # 워크스페이스 Git 저장소 커밋 이력 추출 (수동 + AI 커밋)
     commits_by_repo = extract_git_commit_logs(workspace_root)
 
-    # 저장소별 L0~L4 디렉터리(by-repo/), DECISIONS_INDEX.md, PROMPT_HIERARCHY.md, COVERAGE_AUDIT.md 생성
+    # 저장소별 L0~L4 디렉터리(by-repo/), 완전성 감사, 레퍼런스, 통합 L0~L4 디렉터리(prompt-hierarchy/) 생성
     write_by_repo_structure_and_decisions_index(
         target_dir, workspace_root, collected_items, prompt_records, commits_by_repo=commits_by_repo
     )
-    write_references_directory(target_dir)
-    write_prompt_hierarchy_directory(target_dir, collected_items, prompt_records, commits_by_repo)
-    write_prompt_hierarchy_markdown(target_dir, collected_items, len(prompt_records), commits_by_repo)
     _, audit_warnings = generate_coverage_audit_markdown(
         target_dir=target_dir,
         workspace_root=workspace_root,
@@ -3606,6 +3678,9 @@ def collect_all(  # ---- 12
         prev_stats=prev_stats,
         include_global=include_global,
     )
+    write_references_directory(target_dir)
+    write_prompt_hierarchy_directory(target_dir, collected_items, prompt_records, commits_by_repo)
+    write_prompt_hierarchy_markdown(target_dir, collected_items, len(prompt_records), commits_by_repo)
 
     # INDEX.md 및 MANIFEST.json 기록
     index_path = generate_index_markdown(
