@@ -145,6 +145,8 @@
 # │ LEGACY_PROJECT_ALIASES       │ dict[str, str]          │ 구 저장소명 -> 현 by-repo 저장소 경로 별칭 표  │
 # │ HIERARCHY_LAYER_META         │ dict[str, tuple]        │ L0~L4 프롬프트·컨텍스트 계층 정의 및 폴더명 표 │
 # │ HIERARCHY_REFERENCES         │ tuple[tuple, ...]       │ Chip Huyen 저서 및 핵심 논문 근거 인용 목록    │
+# │ CHIP_HUYEN_REFERENCES        │ tuple[tuple, ...]       │ Chip Huyen 공식 책·GitHub·블로그·도구 링크 표  │
+# │ HIERARCHY_LAYER_SPECS        │ dict[str, dict]         │ L0~L4 계층별 규약·충돌해소·작성 템플릿 명세    │
 # │ MAX_FLAT_FILENAME_BYTES      │ int                     │ 평탄화 파일명 최대 UTF-8 바이트 수 (240)       │
 # │ CATEGORY_META                │ dict[str, tuple]        │ 6대 수집 관점 코드 -> (표시 제목, 상세 설명)   │
 # │ PROMPT_EXACT_NAMES           │ set[str]                │ 프롬프트 명세서로 즉시 분류할 파일명 집합      │
@@ -207,6 +209,8 @@
 # │ load_existing_prompt_records(path) -> list  │ 기존 JSONL 프롬프트 로드 (원본 TTL 삭제 대비 영구 보존)   │
 # │ extract_git_commit_logs(ws_root) -> dict    │ 워크스페이스 전체 Git 저장소의 수동/AI 커밋 이력 추출     │
 # │ write_by_repo_structure_and_decisions_index │ L0~L4 by-repo/ 트리·GIT_LOG·DECISIONS_INDEX.md 생성       │
+# │ write_references_directory(target_dir)      │ references/ 디렉터리(Chip Huyen·논문 링크) 생성·보존      │
+# │ write_prompt_hierarchy_directory(...)       │ prompt-hierarchy/ 5계층(SPEC·INDEX·템플릿) 디렉터리 생성  │
 # │ write_prompt_hierarchy_markdown(...) ->Path │ L0~L4 프롬프트 계층 인덱스 및 논문 근거 문서 생성         │
 # │ generate_coverage_audit_markdown(...)       │ 누락 감사 리포트(COVERAGE_AUDIT.md) 및 단조증가 검증      │
 # │ commit_local_git_snapshot(...) -> bool      │ ~/central-docs 로컬 Git 스냅샷 자동 커밋(--git-snapshot)  │
@@ -582,6 +586,179 @@ HIERARCHY_REFERENCES: tuple[tuple[str, str, str, str], ...] = (
         "Context Rot 대응을 위한 고신호 토큰 선별, 시스템 프롬프트 구획화(L0), 구조화 노트(L3), 컴팩션·서브에이전트 패턴 제시",
     ),
 )
+
+
+# Chip Huyen 공식 링크 전수 목록 (저서 · GitHub 동반 저장소 · 블로그 · Ch.5 추천 가이드/보안 도구)  # ---- 21
+CHIP_HUYEN_REFERENCES: tuple[tuple[str, str, str, str], ...] = (
+    (
+        "도서 · 공식 허브",
+        "Chip Huyen — Books Landing Page",
+        "https://huyenchip.com/books",
+        "AI Engineering(2025), Designing Machine Learning Systems(2022), Machine Learning Interviews 공식 소개 페이지",
+    ),
+    (
+        "도서 · O'Reilly",
+        "AI Engineering: Building Applications with Foundation Models (O'Reilly, 2025, ISBN 9781098166298)",
+        "https://www.oreilly.com/library/view/ai-engineering/9781098166298/",
+        "Ch.5 Prompt Engineering(System/User 분리, Instruction Hierarchy, 위치 편향, 프롬프트 카탈로그·버전 관리) 및 Ch.6 RAG and Agents(메모리·도구·계획)",
+    ),
+    (
+        "도서 · 공식 GitHub",
+        "chiphuyen/aie-book — AI Engineering 공식 동반 저장소",
+        "https://github.com/chiphuyen/aie-book",
+        "책 집필 시 수집한 참고 문헌, 챕터별 요약, 프레임워크, 커뮤니티 학습 자료 공식 저장소",
+    ),
+    (
+        "도서 · 챕터별 참고자료",
+        "chiphuyen/aie-book/resources.md — 챕터별 큐레이션 논문·가이드·보안 도구 목록",
+        "https://github.com/chiphuyen/aie-book/blob/main/resources.md",
+        "Ch.5 Prompt Engineering 가이드(Anthropic/Brex), Instruction Hierarchy·Prompt Injection 논문, PyRIT/Garak 등 방어 도구 수록",
+    ),
+    (
+        "도서 · 챕터 요약",
+        "chiphuyen/aie-book/chapter-summaries.md — 전 챕터 핵심 요약",
+        "https://github.com/chiphuyen/aie-book/blob/main/chapter-summaries.md",
+        "Prompt Anatomy(Task Description / Examples / Task Input), Robustness, RAG, Agents, Evaluation 요약",
+    ),
+    (
+        "블로그 · 전체 아카이브",
+        "Chip Huyen Blog Archive",
+        "https://huyenchip.com/blog/",
+        "AI Engineering · MLOps · LLM 프로덕션 에세이 전체 아카이브",
+    ),
+    (
+        "블로그 · 에이전트 (2025)",
+        "Agents (2025-01-07)",
+        "https://huyenchip.com/2025/01/07/agents.html",
+        "AI 에이전트 핵심 구조(Tools · Planning · Memory), 실패 모드 및 멀티스텝 평가 프레임워크",
+    ),
+    (
+        "블로그 · 플랫폼 (2024)",
+        "Building A Generative AI Platform (2024-07-25)",
+        "https://huyenchip.com/2024/07/25/genai-platform.html",
+        "엔터프라이즈 GenAI 플랫폼 계층(컨텍스트 보강·가드레일·라우팅·캐싱·관측성·보안)",
+    ),
+    (
+        "블로그 · 오픈소스 (2024)",
+        "What I Learned from Looking at 900 Most Popular Open Source AI Tools (2024-03-14)",
+        "https://huyenchip.com/2024/03/14/ai-oss.html",
+        "오픈소스 AI 생태계 900개 저장소 구조 분석 및 파운데이션 모델 스택 동향",
+    ),
+    (
+        "블로그 · 연구 과제 (2023)",
+        "Open Challenges in LLM Research (2023-08-16)",
+        "https://huyenchip.com/2023/08/16/llm-research-open-challenges.html",
+        "환각 감소, 긴 컨텍스트·RAG 최적화, 에이전트 신뢰성, 효율화 등 10대 핵심 난제",
+    ),
+    (
+        "블로그 · 프로덕션 (2023)",
+        "Building LLM Applications for Production (2023-04-11)",
+        "https://huyenchip.com/2023/04/11/llm-engineering.html",
+        "프롬프트 민감도·비결정성·제어 흐름 조합 등 데모에서 프로덕션으로 가는 핵심 장벽 분석",
+    ),
+    (
+        "Ch.5 추천 · 튜토리얼",
+        "Anthropic Prompt Engineering Interactive Tutorial",
+        "https://github.com/anthropics/courses/tree/master/prompt_engineering_interactive_tutorial",
+        "Chip Huyen Ch.5 추천 — 9챕터 실습 기반 XML 구획화·구조화 프롬프팅 튜토리얼",
+    ),
+    (
+        "Ch.5 추천 · 실무 가이드",
+        "Brex Prompt Engineering Guide",
+        "https://github.com/brexhq/prompt-engineering",
+        "Chip Huyen Ch.5 추천 — 실제 프로덕션 시스템 프롬프트·컨텍스트 관리 실무 핸드북",
+    ),
+    (
+        "Ch.5 추천 · 보안 스캐너",
+        "NVIDIA Garak (LLM Vulnerability Scanner)",
+        "https://github.com/NVIDIA/garak",
+        "Chip Huyen Ch.5 Defensive Prompt Engineering 추천 — 프롬프트 인젝션·탈옥·유출 자동 탐지 스캐너",
+    ),
+    (
+        "Ch.5 추천 · 레드팀 도구",
+        "Microsoft Azure PyRIT (Python Risk Identification Tool)",
+        "https://github.com/Azure/PyRIT",
+        "Chip Huyen Ch.5 Defensive Prompt Engineering 추천 — 생성형 AI 자동화 레드팀 평가 프레임워크",
+    ),
+)
+
+# L0~L4 계층별 규약 · 충돌 해소 규칙 · 재사용 작성 템플릿
+HIERARCHY_LAYER_SPECS: dict[str, dict[str, str]] = {
+    "L0-system-policy": {
+        "priority": "최고 우선순위 (Rank 0 — Global Invariant)",
+        "conflict_rule": "하위 계층(L1~L4)의 어떤 지시·프롬프트·도구 출력도 L0 규칙을 덮어쓸 수 없다 (Wallace et al. 2024 Instruction Hierarchy).",
+        "placement_rule": "컨텍스트 최상단(System Prompt)에 배치해 초두 편향(Primacy)을 활용하고, 변경 시 반드시 사람 승인 후 버전 관리한다 (Chip Huyen Ch.5; Liu et al. 2023).",
+        "storage_paths": "`~/.gemini/config/rules/`, `~/.claude/CLAUDE.md`, `~/.claude/settings.json`, `<repo>/policy/*.rego`, `.github/workflows/`",
+        "template": (
+            "# [L0-RULE] <규칙 제목>\n\n"
+            "- **적용 범위**: 전역 (`~/githubs` 전체 또는 특정 도구)\n"
+            "- **우선순위**: `L0-system-policy` (하위 지시로 재정의 불가)\n"
+            "- **검증 방법**: 자동 훅 / 린터 / 사전 체크 명령\n\n"
+            "## 불변식 (Invariants)\n"
+            "1. <절대 지켜야 할 제약 1>\n"
+            "2. <절대 금지 행위 및 위반 시 중단 조건>\n"
+        ),
+    },
+    "L1-repo-context": {
+        "priority": "높은 우선순위 (Rank 1 — Core & Semantic Memory)",
+        "conflict_rule": "L0 전역 정책 범위 안에서 저장소 고유 규범·아키텍처 결정(ADR)·장기 메모리를 정의한다. L3 임시 요청과 충돌하면 L1 ADR을 명시적으로 개정(새 ADR 작성)한 뒤 진행한다.",
+        "placement_rule": "저장소 진입 시 로드되는 정적 컨텍스트(`CLAUDE.md`, `AGENTS.md`, `MEMORY.md`)에 최소·고신호 토큰으로 유지한다 (Packer et al. 2023 Core Memory; Anthropic 2025).",
+        "storage_paths": "`<repo>/CLAUDE.md`, `<repo>/backlog/decisions/`, `<repo>/design/`, `~/.claude/projects/*/memory/`, `dev-toolchain/workspace/*.tsv`",
+        "template": (
+            "# [L1-DECISION / CONTEXT] <결정 또는 저장소 규범 제목>\n\n"
+            "- **저장소**: `<repo>`\n"
+            "- **상태**: `Proposed | Accepted | Superseded`\n"
+            "- **근거**: <실측 데이터 / 논문 / 제약 조건>\n\n"
+            "## 결정 내용\n- <채택한 설계·규칙>\n\n"
+            "## 기각한 대안과 이유\n- <대안 A>: <기각 사유>\n"
+        ),
+    },
+    "L2-skills-tools": {
+        "priority": "중상 우선순위 (Rank 2 — Reusable Promptware & Tool Schema)",
+        "conflict_rule": "L0/L1 정책을 준수하는 재사용 절차·스킬·훅 계약이다. 코드와 분리된 독립 파일로 버전 관리하며 테스트로 회귀를 막는다 (Chip Huyen Ch.5; Chen et al. 2025 Promptware Engineering).",
+        "placement_rule": "필요한 작업 시점에만 온디맨드로 로드(Progressive Disclosure)해 컨텍스트 비대화(Context Rot)를 방지한다 (Anthropic 2025).",
+        "storage_paths": "`~/.claude/{skills,hooks}`, `~/.codex/skills`, `~/.cursor/{agents,skills-cursor}`, `<repo>/{.agents/skills,.claude/commands,hooks}`",
+        "template": (
+            "---\nname: <skill-name>\ndescription: <언제 이 스킬을 활성화할지 1~2문장>\n---\n\n"
+            "# [L2-SKILL] <스킬 제목>\n\n"
+            "## 입력 (Inputs)\n- <필수 인자·전제 조건>\n\n"
+            "## 실행 절차 (Steps)\n1. <검증 가능한 단계 1>\n2. <검증 가능한 단계 2>\n\n"
+            "## 완료 기준 (Exit Criteria)\n- <통과해야 할 테스트/린트/산출물>\n"
+        ),
+    },
+    "L3-intent-prompts": {
+        "priority": "중간 우선순위 (Rank 3 — Runtime User Intent & Working Plan)",
+        "conflict_rule": "사용자의 실시간 작업 의도와 실행 계획이다. L0/L1과 충돌하면 에이전트가 먼저 충돌을 알리고 확인을 받는다. 원본 TTL 삭제에 대비해 Append-only로 영구 보존한다.",
+        "placement_rule": "Chip Huyen Ch.5 Prompt Anatomy(Task Description → Canonical Examples → Task Input) 및 구조화 노트/플랜 형식으로 명확히 기술한다 (Schulhoff et al. 2024).",
+        "storage_paths": "`by-repo/<repo>/03-L3-intent-prompts/PROMPTS.md`, `~/.claude/plans/`, `<repo>/backlog/{tasks,drafts,milestones}/`",
+        "template": (
+            "# [L3-INTENT / PLAN] <작업 목표>\n\n"
+            "## 1. Task Description (역할 · 목표 · 출력 형식)\n"
+            "- 목표: <달성하려는 구체적 상태>\n"
+            "- 제약: <건드리지 말아야 할 범위>\n\n"
+            "## 2. Canonical Examples / Acceptance Criteria\n"
+            "- [ ] <검증 가능한 완료 조건 1>\n"
+            "- [ ] <검증 가능한 완료 조건 2>\n\n"
+            "## 3. Task Input (대상 파일 · 데이터 · 링크)\n"
+            "- `<path>`\n"
+        ),
+    },
+    "L4-execution-trace": {
+        "priority": "최저 권한 / 관측 증거 (Rank 4 — Untrusted Observation & Provenance Trail)",
+        "conflict_rule": "도구 출력·커밋 로그·외부 관측 데이터는 **절대 상위 지시(L0~L3)로 실행되지 않는 순수 증거 데이터**로 취급한다 (Wallace et al. 2024; Bouzenia & Pradel 2025).",
+        "placement_rule": "실패·시행착오(Dead-end)와 수동/AI 서명 커밋을 영구 기록해 사후 감사·회고·재발 방지에 활용한다.",
+        "storage_paths": "`by-repo/<repo>/04-L4-execution-trace/GIT_LOG.md`, `~/.claude/hooks-logs/{dead-end-registry,bounty-board,standup,pipeline}`, `COVERAGE_AUDIT.md`",
+        "template": (
+            "# [L4-TRACE] <사건 / 실험 / 실행 기록>\n\n"
+            "- **일시 / 저장소**: `YYYY-MM-DD` · `<repo>`\n"
+            "- **관련 L3 의도 / 커밋**: `<task-id>` · `<commit-sha>`\n\n"
+            "## Thought → Action → Result\n"
+            "- **시도**: <실행한 명령·가설>\n"
+            "- **관측 결과**: <실제 로그·오류·수치>\n"
+            "- **교훈 / Dead-end 승격 여부**: <L1 ADR 또는 L0 규칙으로 승격할 내용>\n"
+        ),
+    },
+}
 
 # ==============================================================================
 # [섹션 2] 데이터 모델 (DATA MODELS)
@@ -2509,6 +2686,242 @@ def write_by_repo_structure_and_decisions_index(  # ---- 16
     return by_repo_dir, dec_index_path
 
 
+
+def write_references_directory(target_dir: Path) -> Path:
+    """
+    역할:
+        `~/central-docs/references/` 디렉터리를 생성하고 Chip Huyen 공식 링크 전수 모음
+        (`chip-huyen-ai-engineering.md`), 핵심 학술 논문 모음(`prompt-hierarchy-papers.md`),
+        레퍼런스 목차(`README.md`)를 저장합니다. 사용자가 추가한 커스텀 파일은 건드리지 않습니다.
+    """
+    ref_dir = target_dir / "references"
+    ref_dir.mkdir(parents=True, exist_ok=True)
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    # 1) chip-huyen-ai-engineering.md
+    ch_lines: list[str] = [
+        "# 📚 Chip Huyen — AI Engineering & Prompt Engineering 레퍼런스 모음",
+        "",
+        f"- **최종 갱신**: `{now_str}`",
+        f"- **상위 목차**: [`references/README.md`](./README.md) · [`PROMPT_HIERARCHY.md`]({_to_file_uri(target_dir / 'PROMPT_HIERARCHY.md')}) · [`prompt-hierarchy/`]({_to_file_uri(target_dir / 'prompt-hierarchy')})",
+        "",
+        "## 1. Chip Huyen 공식 링크 전수 목록",
+        "",
+        "| 구분 | 제목 / 링크 | 핵심 내용 및 활용 지점 |",
+        "| :--- | :--- | :--- |",
+    ]
+    for kind, title, url, desc in CHIP_HUYEN_REFERENCES:
+        ch_lines.append(f"| `{kind}` | [{title}]({url}) | {desc} |")
+
+    ch_lines.extend([
+        "",
+        "## 2. *AI Engineering* (O'Reilly, 2025) Ch.5–Ch.6 핵심 요약 (본 아카이브 적용 근거)",
+        "",
+        "1. **System Prompt vs. User Prompt 분리 (Ch.5)**: 전역 제약·역할·가드레일(`L0`)과 동적 작업 입력(`L3`)을 엄격히 분리.",
+        "2. **Instruction Hierarchy (Ch.5 — Defensive Prompt Engineering)**: OpenAI *Wallace et al. (2024)* 인용 — `System > User > Model/Tool Output` 권한 계층으로 프롬프트 인젝션·탈옥 방어.",
+        "3. **Prompt Anatomy (Ch.5)**: `Task Description(역할·지시·출력형식)` + `Examples(Few-shot)` + `Task Input(입력 데이터)` 3요소 구조화.",
+        "4. **위치 편향(Position Bias, Ch.5)**: *Lost in the Middle (Liu et al., 2023)* 근거 — 긴 평탄 텍스트 중간에 묻히지 않도록 핵심 규약을 경계 위치에 배치.",
+        "5. **프롬프트 코드 분리 · 카탈로그 · 버전 관리 (Ch.5 — Organizing and Versioning Prompts)**: 프롬프트를 코드 문자열에서 분리해 독립 카탈로그(`L2`)로 버전 관리·테스트·롤백.",
+        "6. **RAG & 에이전트 메모리 계층 (Ch.6)**: 유한 컨텍스트 윈도우를 극복하기 위해 단기 컨텍스트(`L3`)와 외부 장기 메모리(`L1`)·검색/관측(`L4`)을 계층적으로 운영.",
+        "",
+    ])
+    (ref_dir / "chip-huyen-ai-engineering.md").write_text("\n".join(ch_lines), encoding="utf-8")
+
+    # 2) prompt-hierarchy-papers.md
+    pp_lines: list[str] = [
+        "# 🎓 프롬프트 · 컨텍스트 계층구조 핵심 논문 & 엔지니어링 문헌",
+        "",
+        f"- **최종 갱신**: `{now_str}`",
+        f"- **상위 목차**: [`references/README.md`](./README.md) · [`chip-huyen-ai-engineering.md`](./chip-huyen-ai-engineering.md)",
+        "",
+        "## 핵심 논문 및 가이드 목록",
+        "",
+        "| 저자 / 연도 | 논문 · 문헌 (링크) | 핵심 근거 및 본 아카이브(`L0`~`L4`) 반영 지점 |",
+        "| :--- | :--- | :--- |",
+    ]
+    for author, title, url, summary in HIERARCHY_REFERENCES:
+        pp_lines.append(f"| **{author}** | [{title}]({url}) | {summary} |")
+    pp_lines.append("")
+    (ref_dir / "prompt-hierarchy-papers.md").write_text("\n".join(pp_lines), encoding="utf-8")
+
+    # 3) references/README.md
+    custom_files = sorted(
+        p for p in ref_dir.iterdir()
+        if p.is_file() and p.name not in {"README.md", "chip-huyen-ai-engineering.md", "prompt-hierarchy-papers.md"} and not p.name.startswith(".")
+    )
+    rm_lines: list[str] = [
+        "# 📖 Central Docs 레퍼런스 라이브러리 (`references/`)",
+        "",
+        f"- **최종 갱신**: `{now_str}`",
+        "- **보존 정책**: 자동 생성 레퍼런스 2종은 매 수집마다 최신화되며, 이 폴더에 직접 추가하신 커스텀 레퍼런스 파일은 재수집(`launchd` 포함) 시 삭제되지 않고 보존됩니다.",
+        "",
+        "## 기본 수록 레퍼런스",
+        "",
+        "| 파일 | 설명 |",
+        "| :--- | :--- |",
+        f"| [`chip-huyen-ai-engineering.md`]({_to_file_uri(ref_dir / 'chip-huyen-ai-engineering.md')}) | Chip Huyen *AI Engineering*(2025) 공식 도서·GitHub(`aie-book`)·블로그·Ch.5 추천 도구 링크 15종 및 Ch.5–6 요약 |",
+        f"| [`prompt-hierarchy-papers.md`]({_to_file_uri(ref_dir / 'prompt-hierarchy-papers.md')}) | Instruction Hierarchy · Lost in the Middle · MemGPT · Prompt Report · Promptware · SWE Trajectories · Context Engineering 논문 근거 9종 |",
+        "",
+        "## 연결된 프롬프트 계층 디렉터리",
+        "",
+        f"- 🏛️ **[프롬프트 5계층 디렉터리 (`prompt-hierarchy/`)]({_to_file_uri(target_dir / 'prompt-hierarchy')})**",
+        f"- 📑 **[프롬프트 계층 요약 (`PROMPT_HIERARCHY.md`)]({_to_file_uri(target_dir / 'PROMPT_HIERARCHY.md')})**",
+        "",
+    ]
+    if custom_files:
+        rm_lines.extend(["## 사용자 추가 레퍼런스", ""])
+        for cf in custom_files:
+            rm_lines.append(f"- [`{cf.name}`]({_to_file_uri(cf)})")
+        rm_lines.append("")
+    (ref_dir / "README.md").write_text("\n".join(rm_lines), encoding="utf-8")
+    return ref_dir
+
+
+def write_prompt_hierarchy_directory(
+    target_dir: Path,
+    items: list[CollectedItem],
+    prompt_records: list[PromptRecord],
+    commits_by_repo: dict[str, list[dict[str, str]]],
+) -> Path:
+    """
+    역할:
+        최상위 통합 프롬프트 5계층 디렉터리(`~/central-docs/prompt-hierarchy/`)를 생성합니다.
+        계층별 폴더(`00-L0-system-policy` .. `04-L4-execution-trace`)마다 규약·충돌해소·작성 템플릿
+        (`LAYER_SPEC.md`)과 전 저장소 횡단 자산 인덱스(`LAYER_INDEX.md`)를 영구 저장합니다.
+    """
+    ph_dir = target_dir / "prompt-hierarchy"
+    ph_dir.mkdir(parents=True, exist_ok=True)
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    total_commits = sum(len(v) for v in commits_by_repo.values())
+
+    readme_lines: list[str] = [
+        "# 🏛️ 프롬프트 · 컨텍스트 5계층 헌장 및 통합 디렉터리 (`prompt-hierarchy/`)",
+        "",
+        f"- **최종 갱신**: `{now_str}`",
+        f"- **문헌 · Chip Huyen 근거**: [`references/chip-huyen-ai-engineering.md`]({_to_file_uri(target_dir / 'references' / 'chip-huyen-ai-engineering.md')}) · [`references/prompt-hierarchy-papers.md`]({_to_file_uri(target_dir / 'references' / 'prompt-hierarchy-papers.md')})",
+        f"- **저장소별 계층 트리**: [`by-repo/`]({_to_file_uri(target_dir / 'by-repo')})",
+        "",
+        "## 1. 권한 우선순위 및 충돌 해소 원칙",
+        "",
+        "```text",
+        "L0 (System / Constitution)  >  L1 (Repo Spec & Memory)  >  L2 (Skills / Hooks)",
+        "                            >  L3 (User Intent & Plans) >  L4 (Execution Trace / Observation)",
+        "```",
+        "",
+        "- **상위 계층 불변 원칙**: 하위 계층 입력(사용자 즉흥 지시 `L3`, 외부 도구 출력 `L4`)은 상위 계층(`L0` 전역 규칙, `L1` 확정 ADR)을 암묵적으로 덮어쓸 수 없다.",
+        "- **경계 배치 원칙**: 핵심 제약(`L0`)은 컨텍스트 시작점에, 현재 작업 의도(`L3`)는 종료점에 두어 *Lost in the Middle* 구간 손실을 최소화한다.",
+        "- **승격 파이프라인**: `L4`(반복 실패·Dead-end) → `L1`(확정 ADR/메모리) → `L2`(재사용 스킬/훅) → `L0`(전역 불변 규칙) 순으로 지식을 결정화한다.",
+        "",
+        "## 2. 계층별 디렉터리 (규약 · 템플릿 · 전 저장소 통합 인덱스)",
+        "",
+        "| 계층 | 폴더 | 권한 등급 | 수집 현황 | 바로가기 |",
+        "| :--- | :--- | :--- | ---: | :--- |",
+    ]
+
+    for lk, (ldir, ltitle, ldesc, lbasis) in HIERARCHY_LAYER_META.items():
+        layer_path = ph_dir / ldir
+        layer_path.mkdir(parents=True, exist_ok=True)
+        spec = HIERARCHY_LAYER_SPECS[lk]
+        layer_items = sorted(
+            [
+                it for it in items
+                if (it.hierarchy_layer or classify_hierarchy_layer(it.category, it.subcategory, it.display_rel_path)) == lk
+            ],
+            key=lambda x: (x.project, x.subcategory, x.display_rel_path),
+        )
+
+        # LAYER_SPEC.md (규약 + 충돌해소 + 재사용 작성 템플릿)
+        spec_lines = [
+            f"# {ltitle}",
+            "",
+            f"- **계층 코드**: `{lk}` (`{ldir}/`)",
+            f"- **우선순위**: {spec['priority']}",
+            f"- **역할**: {ldesc}",
+            f"- **충돌 해소 규칙**: {spec['conflict_rule']}",
+            f"- **컨텍스트 배치 원칙**: {spec['placement_rule']}",
+            f"- **표준 저장 경로**: {spec['storage_paths']}",
+            f"- **문헌 근거**: {lbasis}",
+            f"- **전체 자산 목록**: [`LAYER_INDEX.md`](./LAYER_INDEX.md) ({len(layer_items):,}개)",
+            "",
+            "---",
+            "",
+            "## 표준 작성 템플릿 (Copy & Reuse)",
+            "",
+            "```markdown",
+            spec["template"].rstrip(),
+            "```",
+            "",
+        ]
+        (layer_path / "LAYER_SPEC.md").write_text("\n".join(spec_lines), encoding="utf-8")
+
+        # LAYER_INDEX.md (해당 계층 전 저장소 통합 목록)
+        idx_lines = [
+            f"# 📑 `{ldir}` 전 저장소 통합 자산 인덱스",
+            "",
+            f"- **갱신 일시**: `{now_str}`",
+            f"- **규약 및 템플릿**: [`LAYER_SPEC.md`](./LAYER_SPEC.md)",
+            f"- **총 수집 파일**: **{len(layer_items):,}개**",
+            "",
+        ]
+        if lk == "L3-intent-prompts":
+            idx_lines.extend([
+                "## 💬 4대 AI 도구 영구 보존 프롬프트 아카이브 (Append-only)",
+                "",
+                f"- **총 고유 프롬프트**: **{len(prompt_records):,}건**",
+                f"- 🕒 [전체 시계열 통합본 (`ALL_PROMPTS_TIMELINE.md`)]({_to_file_uri(target_dir / 'prompt__EXTRACTED__ALL_PROMPTS_TIMELINE.md')})",
+                f"- 🤖 [Claude Code 프로젝트별]({_to_file_uri(target_dir / 'prompt__EXTRACTED__CLAUDE_PROMPTS_BY_PROJECT.md')})",
+                f"- 🚀 [Antigravity & Gemini 세션별]({_to_file_uri(target_dir / 'prompt__EXTRACTED__ANTIGRAVITY_GEMINI_PROMPTS.md')})",
+                f"- 🧭 [Codex & Cursor 모음]({_to_file_uri(target_dir / 'prompt__EXTRACTED__CODEX_CURSOR_PROMPTS.md')})",
+                f"- 🧾 [정규화 JSONL 데이터셋]({_to_file_uri(target_dir / 'prompt__EXTRACTED__ALL_PROMPTS_DATASET.jsonl')})",
+                "",
+            ])
+        elif lk == "L4-execution-trace":
+            idx_lines.extend([
+                "## 🔎 저장소별 Git 커밋 이력 (`GIT_LOG.md`) & 완전성 감사",
+                "",
+                f"- 🛡️ **[완전성 · 누락 감사 리포트 (`COVERAGE_AUDIT.md`)]({_to_file_uri(target_dir / 'COVERAGE_AUDIT.md')})**",
+                f"- **총 추출 커밋**: **{total_commits:,}건** (**{len(commits_by_repo)}개** Git 저장소)",
+                "",
+                "| 저장소 | 커밋 수 | `GIT_LOG.md` 바로가기 |",
+                "| :--- | ---: | :--- |",
+            ])
+            for repo_key, clist in sorted(commits_by_repo.items()):
+                g_uri = _to_file_uri(target_dir / "by-repo" / repo_key / ldir / "GIT_LOG.md")
+                idx_lines.append(f"| `{_escape_md_table(repo_key)}` | {len(clist):,} | [`GIT_LOG.md`]({g_uri}) |")
+            idx_lines.append("")
+
+        idx_lines.extend(["## 📂 수집 파일 상세 목록", ""])
+        if not layer_items:
+            idx_lines.append("- _수집된 파일이 없습니다._")
+        else:
+            idx_lines.extend([
+                "| 프로젝트 / 출처 | 세부 분류 | 원본 경로 | 중앙 사본 | 수정일 |",
+                "| :--- | :--- | :--- | :--- | :--- |",
+            ])
+            for it in layer_items:
+                idx_lines.append(
+                    f"| `{_escape_md_table(it.project)}` | `{it.subcategory}` | "
+                    f"[`{_escape_md_table(it.display_rel_path)}`]({_to_file_uri(it.source_path)}) | "
+                    f"[`{_escape_md_table(it.flat_filename)}`]({_to_file_uri(target_dir / it.flat_filename)}) | {it.modified_at} |"
+                )
+        idx_lines.append("")
+        (layer_path / "LAYER_INDEX.md").write_text("\n".join(idx_lines), encoding="utf-8")
+
+        stat_str = f"{len(layer_items):,}개"
+        if lk == "L3-intent-prompts":
+            stat_str += f" + 프롬프트 {len(prompt_records):,}건"
+        elif lk == "L4-execution-trace":
+            stat_str += f" + 커밋 {total_commits:,}건"
+        readme_lines.append(
+            f"| {ltitle} | `{ldir}/` | {spec['priority']} | **{stat_str}** | "
+            f"[규약·템플릿]({_to_file_uri(layer_path / 'LAYER_SPEC.md')}) · [전체 목록]({_to_file_uri(layer_path / 'LAYER_INDEX.md')}) |"
+        )
+
+    readme_lines.append("")
+    (ph_dir / "README.md").write_text("\n".join(readme_lines), encoding="utf-8")
+    return ph_dir
+
+
 def write_prompt_hierarchy_markdown(
     target_dir: Path,
     items: list[CollectedItem],
@@ -2529,6 +2942,8 @@ def write_prompt_hierarchy_markdown(
         "",
         f"- **최종 갱신**: `{now_str}`",
         f"- **총 수집 자산**: **{len(items):,}개** | **영구 보존 프롬프트(L3)**: **{prompt_count:,}건** | **Git 커밋(L4)**: **{total_commits:,}건**",
+        f"- **프롬프트 계층 통합 디렉터리 (규약·템플릿·전수목록)**: [`prompt-hierarchy/`]({_to_file_uri(target_dir / 'prompt-hierarchy')})",
+        f"- **Chip Huyen & 논문 레퍼런스 디렉터리**: [`references/`]({_to_file_uri(target_dir / 'references')}) ([Chip Huyen 링크 모음]({_to_file_uri(target_dir / 'references' / 'chip-huyen-ai-engineering.md')}) · [핵심 논문]({_to_file_uri(target_dir / 'references' / 'prompt-hierarchy-papers.md')}))",
         f"- **저장소별 계층 폴더**: [`by-repo/`]({_to_file_uri(target_dir / 'by-repo')}) (각 저장소 아래 `00-L0`~`04-L4` 순 정렬)",
         "",
         "## 1. 5계층 구조 및 실시간 집계",
@@ -2811,7 +3226,8 @@ def generate_index_markdown(
     lines.extend([
         "## 🧭 프롬프트 계층 · 저장소별 결정사항 · 완전성 감사 바로가기",
         "",
-        f"- 🏛️ **[프롬프트 · 컨텍스트 5계층 인덱스 & 논문 근거 (`PROMPT_HIERARCHY.md`)]({_to_file_uri(target_dir / 'PROMPT_HIERARCHY.md')})**",
+        f"- 🏛️ **[프롬프트 · 컨텍스트 5계층 디렉터리 (`prompt-hierarchy/`)]({_to_file_uri(target_dir / 'prompt-hierarchy')})** · [요약 인덱스 (`PROMPT_HIERARCHY.md`)]({_to_file_uri(target_dir / 'PROMPT_HIERARCHY.md')})",
+        f"- 📚 **[Chip Huyen & 논문 레퍼런스 디렉터리 (`references/`)]({_to_file_uri(target_dir / 'references')})**",
         f"- 📑 **[저장소별 결정사항 통합 인덱스 (`DECISIONS_INDEX.md`)]({_to_file_uri(target_dir / 'DECISIONS_INDEX.md')})**",
         f"- 🛡️ **[완전성 검증 & 누락 감사 리포트 (`COVERAGE_AUDIT.md`)]({_to_file_uri(target_dir / 'COVERAGE_AUDIT.md')})**",
         f"- 📂 **[저장소별 L0~L4 분류 폴더 (`by-repo/`)]({_to_file_uri(target_dir / 'by-repo')})** — `00-L0-system-policy` ~ `04-L4-execution-trace` (프롬프트·Git 커밋 포함)",
@@ -2945,9 +3361,16 @@ def _clean_previous_managed_files(target_dir: Path, manifest_path: Path, clean_a
     반환값:
         None
     """
-    by_repo_dir = target_dir / "by-repo"
-    if by_repo_dir.is_dir():
-        shutil.rmtree(by_repo_dir)
+    for managed_dir in ("by-repo", "prompt-hierarchy"):
+        mdir = target_dir / managed_dir
+        if mdir.is_dir():
+            shutil.rmtree(mdir)
+    ref_dir = target_dir / "references"
+    if ref_dir.is_dir():
+        for ref_managed in ("README.md", "chip-huyen-ai-engineering.md", "prompt-hierarchy-papers.md"):
+            rf = ref_dir / ref_managed
+            if rf.is_file():
+                rf.unlink()
     for managed_md in ("DECISIONS_INDEX.md", "PROMPT_HIERARCHY.md", "COVERAGE_AUDIT.md"):
         mf = target_dir / managed_md
         if mf.is_file():
@@ -3102,6 +3525,8 @@ def collect_all(  # ---- 12
     write_by_repo_structure_and_decisions_index(
         target_dir, workspace_root, collected_items, prompt_records, commits_by_repo=commits_by_repo
     )
+    write_references_directory(target_dir)
+    write_prompt_hierarchy_directory(target_dir, collected_items, prompt_records, commits_by_repo)
     write_prompt_hierarchy_markdown(target_dir, collected_items, len(prompt_records), commits_by_repo)
     _, audit_warnings = generate_coverage_audit_markdown(
         target_dir=target_dir,
@@ -3385,7 +3810,9 @@ def main() -> None:
 
     print(f"\n✨ 완료! 총 {len(items)}개의 파일이 '{target_dir}' (평탄 + by-repo/ 저장소별 폴더)에 수집되었습니다.")
     print(f"   📑 통합 목차 및 출처 인덱스 : {index_path}")
-    print(f"   🏛️ 프롬프트 계층 & 논문근거 : {target_dir / 'PROMPT_HIERARCHY.md'}")
+    print(f"   🏛️ 프롬프트 계층 디렉터리   : {target_dir / 'prompt-hierarchy'}")
+    print(f"   📚 레퍼런스(Chip Huyen·논문): {target_dir / 'references'}")
+    print(f"   📑 프롬프트 계층 요약 인덱스: {target_dir / 'PROMPT_HIERARCHY.md'}")
     print(f"   🧭 저장소별 결정사항 인덱스 : {target_dir / 'DECISIONS_INDEX.md'}")
     print(f"   🛡️ 완전성 · 누락 감사 보고서: {target_dir / 'COVERAGE_AUDIT.md'}")
     print(f"   📂 저장소별 L0~L4 디렉터리  : {target_dir / 'by-repo'}")
@@ -3476,3 +3903,7 @@ if __name__ == "__main__":  # pragma: no cover
 #   설명: 미분류 문서 0건 여부와 직전 MANIFEST 대비 프롬프트/결정 건수 감소 여부를 매 실행마다 검증해
 #   설명: COVERAGE_AUDIT.md에 기록하고 --notify 지정 시 macOS 알림으로 즉시 경고한다.
 #   관련: generate_coverage_audit_markdown(), send_macos_notification()
+# 21 레퍼런스 라이브러리 및 통합 프롬프트 계층 디렉터리
+#   설명: Chip Huyen 공식 저서·GitHub·블로그·도구 링크와 핵심 논문을 references/에 자동 생성(커스텀 파일 보존)하고,
+#   설명: prompt-hierarchy/00-L0..04-L4/ 아래 계층 규약·템플릿(LAYER_SPEC.md)과 전수 목록(LAYER_INDEX.md)을 영구 저장한다.
+#   관련: CHIP_HUYEN_REFERENCES, HIERARCHY_LAYER_SPECS, write_references_directory(), write_prompt_hierarchy_directory()

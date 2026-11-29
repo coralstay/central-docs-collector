@@ -6,7 +6,9 @@
 
 ## 주요 산출물 (`~/central-docs/`)
 
-- **`PROMPT_HIERARCHY.md`** — L0~L4 프롬프트·컨텍스트 5계층 구조 현황 및 Chip Huyen(*AI Engineering*, 2025)·핵심 논문 근거
+- **`references/`** — Chip Huyen 공식 저서·GitHub(`aie-book`)·블로그·Ch.5 도구 링크 15종(`chip-huyen-ai-engineering.md`) 및 핵심 논문 9종(`prompt-hierarchy-papers.md`) 라이브러리 *(사용자 추가 파일 영구 보존)*
+- **`prompt-hierarchy/`** — 최상위 통합 5계층 디렉터리(`README.md` + `00-L0`~`04-L4`별 규약·충돌해소·작성 템플릿 `LAYER_SPEC.md` & 전 저장소 목록 `LAYER_INDEX.md`)
+- **`PROMPT_HIERARCHY.md`** — L0~L4 프롬프트·컨텍스트 5계층 구조 현황 요약 인덱스
 - **`DECISIONS_INDEX.md`** — 저장소별 ADR·Claude 메모리·플랜·마찰·전역규칙·프롬프트·Git 커밋 통합 인덱스
 - **`COVERAGE_AUDIT.md`** — 워크스페이스 누락 감사(미분류 문서 0건 확인) 및 단조 증가 불변식 검증 보고서
 - **`by-repo/<저장소>/`** — 저장소별 5계층 트리 (`00-L0-system-policy/` ~ `04-L4-execution-trace/`, `PROMPTS.md`, `GIT_LOG.md`, `REPO_SUMMARY.md`)

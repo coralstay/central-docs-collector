@@ -957,12 +957,24 @@ class TestFullCoverageEdgeCasesAndCLI(unittest.TestCase):
         self.assertIn("코덱스 실전 프롬프트", dt_prompts)
         upkeep_prompts = (self.target / "by-repo" / "upkeep" / "03-L3-intent-prompts" / "PROMPTS.md").read_text(encoding="utf-8")
         self.assertIn("코덱스 롤아웃 프롬프트", upkeep_prompts)
-        # PROMPT_HIERARCHY.md 및 COVERAGE_AUDIT.md 생성 검증
+        # PROMPT_HIERARCHY.md, references/, prompt-hierarchy/ 및 COVERAGE_AUDIT.md 생성 검증
         hierarchy_md = (self.target / "PROMPT_HIERARCHY.md").read_text(encoding="utf-8")
         self.assertIn("Chip Huyen", hierarchy_md)
         self.assertIn("2404.13208", hierarchy_md)
         audit_md = (self.target / "COVERAGE_AUDIT.md").read_text(encoding="utf-8")
         self.assertIn("PASS", audit_md)
+
+        ch_ref = (self.target / "references" / "chip-huyen-ai-engineering.md").read_text(encoding="utf-8")
+        self.assertIn("https://github.com/chiphuyen/aie-book", ch_ref)
+        self.assertIn("https://huyenchip.com/2025/01/07/agents.html", ch_ref)
+        self.assertTrue((self.target / "references" / "prompt-hierarchy-papers.md").is_file())
+        self.assertTrue((self.target / "references" / "README.md").is_file())
+
+        ph_readme = (self.target / "prompt-hierarchy" / "README.md").read_text(encoding="utf-8")
+        self.assertIn("L0 (System / Constitution)", ph_readme)
+        for ldir, _, _, _ in collector.HIERARCHY_LAYER_META.values():
+            self.assertTrue((self.target / "prompt-hierarchy" / ldir / "LAYER_SPEC.md").is_file())
+            self.assertTrue((self.target / "prompt-hierarchy" / ldir / "LAYER_INDEX.md").is_file())
         # Codex 메모리·목표 마크다운 내용 검증
         codex_mem_md = (self.target / "decision__EXTRACTED__CODEX_MEMORIES_GOALS.md").read_text(encoding="utf-8")
         self.assertIn("핵심 기억 내용", codex_mem_md)
@@ -1015,7 +1027,9 @@ class TestFullCoverageEdgeCasesAndCLI(unittest.TestCase):
         self.assertIn("feat: manual trace commit", git_log_md)
         self.assertTrue((self.target / ".git").is_dir())
 
-        # 3) 원본 Claude history.jsonl 삭제 시뮬레이션 (30일 TTL 만료) 후 2차 수집
+        # 3) 사용자가 references/에 추가한 커스텀 파일 보존 + 원본 Claude TTL 삭제 시뮬레이션 후 2차 수집
+        custom_ref = self.target / "references" / "my-custom-paper-note.md"
+        custom_ref.write_text("# My Custom Note\n", encoding="utf-8")
         hist_file.unlink()
         with mock.patch.object(collector, "CLAUDE_HOME", mock_claude), \
              mock.patch.object(collector, "GEMINI_HOME", empty_dir), \
@@ -1034,6 +1048,8 @@ class TestFullCoverageEdgeCasesAndCLI(unittest.TestCase):
         self.assertEqual(mdata["preserved_prompt_count"], 1)
         self.assertEqual(mdata["audit_warnings"], [])
         self.assertTrue((self.target / ".git").is_dir())
+        self.assertTrue(custom_ref.is_file())
+        self.assertIn("my-custom-paper-note.md", (self.target / "references" / "README.md").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
