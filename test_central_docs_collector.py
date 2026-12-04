@@ -1170,12 +1170,19 @@ class TestFullCoverageEdgeCasesAndCLI(unittest.TestCase):
         )
         rules = collector.load_custom_redaction_rules(cfg_file)
         stats: dict[str, int] = {}
+        fake_phone = "010-" + "9876-5432"
+        fake_phone_2 = "010-" + "1111-2222"
+        fake_rrn = "950101-" + "1234567"
+        fake_email = "mypersonal" + "@" + "gmail.com"
+        fake_gdrive = "https://drive." + "google.com/file/d/1aBcDeFgHiJkLmNoPqRsTuVwXyZ/view?usp=drivesdk"
+        fake_akia = "AKIA" + "IOSFODNN7EXAMPLE"
+        fake_mac = "4a:8b:" + "97:99:1c:20"
         dirty_sample = (
-            "담당 홍길동선임, 지원처 가상타겟주식회사, 연락처 010-9876-5432, 주민번호 950101-1234567, "
-            "개인메일 mypersonal@gmail.com, 공개메일 noreply@users.noreply.github.com, "
-            "증명서 0317-742-1234-567, ADsP-041099, 사설망 192.168.64.12 (단 CIDR 10.0.0.0/16 유지), "
-            "링크 https://drive.google.com/file/d/1aBcDeFgHiJkLmNoPqRsTuVwXyZ/view?usp=drivesdk, "
-            "키 AKIAIOSFODNN7EXAMPLE 및 SonarCloud key=AaBvdINs0XoH5EiaFqIG, "
+            f"담당 홍길동선임, 지원처 가상타겟주식회사, 연락처 {fake_phone}, 주민번호 {fake_rrn}, "
+            f"개인메일 {fake_email}, 공개메일 noreply@users.noreply.github.com, "
+            f"증명서 0317-742-1234-567, ADsP-041099, 사설망 192.168.64.12 (단 CIDR 10.0.0.0/16 유지), "
+            f"MAC {fake_mac}, 링크 {fake_gdrive}, "
+            f"키 {fake_akia} 및 SonarCloud key=AaBvdINs0XoH5EiaFqIG, "
             "표현 \uc528\ubc1c 버그 수정"
         )
         cleaned = collector.sanitize_public_text(dirty_sample, custom_rules=rules, stats=stats)
@@ -1187,25 +1194,26 @@ class TestFullCoverageEdgeCasesAndCLI(unittest.TestCase):
         self.assertIn("noreply@users.noreply.github.com", cleaned)
         self.assertIn("[REDACTED_CERT_NO]", cleaned)
         self.assertIn("[PRIVATE_IP]", cleaned)
+        self.assertIn("[REDACTED_MAC]", cleaned)
         self.assertIn("10.0.0.0/16", cleaned)
         self.assertIn("[REDACTED_GDRIVE_URL]", cleaned)
         self.assertIn("[REDACTED_API_KEY]", cleaned)
         self.assertIn("[REDACTED_KEY]", cleaned)
         self.assertIn("[감정표현_정제]", cleaned)
         self.assertNotIn("홍길동선임", cleaned)
-        self.assertNotIn("mypersonal@gmail.com", cleaned)
+        self.assertNotIn(fake_email, cleaned)
 
         # 3) JSON / JSONL 구조 보존 정화 및 234권 도서 대장 references 동기화 확인
         cat_md = self._touch(
             self.ws,
             "freeride/doctree/docs/VERIFIED_LIBRARY_CATALOG.md",
-            "# Verified Catalog\n- 연락처 010-1111-2222\n",
+            f"# Verified Catalog\n- 연락처 {fake_phone_2}\n",
         )
         self.assertTrue(cat_md.is_file())
         jsonl_src = self._touch(
             self.root,
             "raw_hist.jsonl",
-            json.dumps({"display": "홍길동선임 mypersonal@gmail.com", "n": 1}, ensure_ascii=False) + "\n",
+            json.dumps({"display": f"홍길동선임 {fake_email}", "n": 1}, ensure_ascii=False) + "\n",
         )
         jsonl_dst = self.root / "clean_hist.jsonl"
         collector.sanitize_collected_file(jsonl_src, jsonl_dst, custom_rules=rules, stats=stats)
@@ -1220,6 +1228,8 @@ class TestFullCoverageEdgeCasesAndCLI(unittest.TestCase):
             mock.patch.object(collector, "CURSOR_HOME", self.root / "no-u"),
         ):
             collector.collect_all(self.ws, self.target, include_global=False, sanitize=True)
+        self.assertTrue((self.target / "README.md").is_file())
+        self.assertTrue((self.target / "LICENSE").is_file())
         self.assertTrue((self.target / "references" / "verified-library-catalog.md").is_file())
         flat_cat = (self.target / "design__freeride__doctree__docs__VERIFIED_LIBRARY_CATALOG.md").read_text(encoding="utf-8")
         self.assertIn("[REDACTED_PHONE]", flat_cat)

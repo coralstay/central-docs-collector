@@ -581,6 +581,20 @@ REDACTION_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
         "[PRIVATE_IP]",
     ),
     (
+        "HARDWARE_MAC",
+        re.compile(r"\b(?!(?:00(?::00){5}|ff(?::ff){5})\b)(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{1,2}\b"),
+        "[REDACTED_MAC]",
+    ),
+    (
+        "UTM_VM_UUID",
+        re.compile(
+            r"\b(utmctl\s+(?:status|start|stop|suspend|resume|delete|clone|ip-address)\s+)"
+            r"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}\b",
+            re.IGNORECASE,
+        ),
+        r"\1[REDACTED_VM_UUID]",
+    ),
+    (
         "PROFANITY",
         re.compile(r"(?:\uc528\ubc1c|\uc2dc\ubc1c|\uc528\ubc14|\ubcd1\uc2e0|\uac1c\uc0c8\ub07c|\uc886\uac19[\uac00-\ud7a3]*|\uc886)"),
         "[감정표현_정제]",
@@ -1075,6 +1089,11 @@ def sanitize_public_text(
         return text
     out = _nfc(text)
 
+    masked_home = _mask_home_username(out, for_uri=False)
+    if masked_home != out and stats is not None:
+        stats["LOCAL_HOST_USER"] = stats.get("LOCAL_HOST_USER", 0) + 1
+    out = masked_home
+
     if custom_rules:
         for cat, term, repl in custom_rules:
             cnt = out.count(term)
@@ -1099,12 +1118,7 @@ def sanitize_public_text(
             stats["PII_EMAIL"] = stats.get("PII_EMAIL", 0) + 1
         return "[REDACTED_EMAIL]"
 
-    out = EMAIL_RE.sub(_replace_email, out)
-
-    masked_home = _mask_home_username(out, for_uri=False)
-    if masked_home != out and stats is not None:
-        stats["LOCAL_HOST_USER"] = stats.get("LOCAL_HOST_USER", 0) + 1
-    return masked_home
+    return EMAIL_RE.sub(_replace_email, out)
 
 
 def _sanitize_json_value(
@@ -3978,6 +3992,60 @@ def generate_index_markdown(
         lines.append("")
 
     index_path.write_text("\n".join(lines), encoding="utf-8")
+
+    readme_lines: list[str] = [
+        "# 🗂️ central-docs — 소프트웨어 엔지니어링 · 의사결정 · 프롬프트 중앙 아카이브",
+        "",
+        "[![License: AGPL-3.0-only](https://img.shields.io/badge/license-AGPL--3.0--only-blue.svg)](./LICENSE)",
+        "",
+        "`coralstay` 워크스페이스의 전 저장소 아키텍처·의사결정(ADR/Task/Dead-end)·에이전트 규칙·스킬과 멀티 에이전트(Claude Code · Antigravity · Codex · Cursor) 실행 중 축적된 프롬프트 코퍼스, 그리고 보유 도서·논문 234건의 공인 서지(`ISBN-13` · `DOI` · `arXiv`) 검증 대장을 단일 계층 구조(`L0`~`L4`)로 통합 보존하는 공개 아카이브입니다. ([`central-docs-collector`](https://github.com/coralstay/central-docs-collector)가 자동 생성·정화)",
+        "",
+        f"- **최종 스냅샷**: `{now_str}`",
+        f"- **수집 자산 수**: **{len(items):,}개** (마크다운 `{md_total:,}개` / 설정·스크립트·데이터셋 `{non_md_total:,}개`)",
+        f"- **영구 보존 프롬프트**: **{prompt_count:,}건** (원본 30일 TTL 만료분 Append-only 승계 포함)",
+        "",
+        "## 🧭 핵심 진입점 (GitHub 상대 경로 바로가기)",
+        "",
+        "| 구분 | 파일 / 디렉터리 | 역할 및 수록 내용 |",
+        "| :--- | :--- | :--- |",
+        "| **전체 파일 색인** | [`INDEX.md`](./INDEX.md) | 6대 관점별·프로젝트별 전체 수집 파일 목록 및 해시 색인 |",
+        "| **프롬프트 5계층 헌장** | [`PROMPT_HIERARCHY.md`](./PROMPT_HIERARCHY.md) · [`prompt-hierarchy/`](./prompt-hierarchy/) | `L0(헌법) > L1(저장소 맥락) > L2(스킬·훅) > L3(작업 의도) > L4(실행 흔적)` 5계층 분류 체계 |",
+        "| **의사결정 통합 색인** | [`DECISIONS_INDEX.md`](./DECISIONS_INDEX.md) · [`by-repo/`](./by-repo/) | 저장소별 아키텍처 결정(ADR), 백로그 카드, 마찰(Friction)·Dead-end 및 서명 커밋 로그 |",
+        "| **보유 서재 234권 대장** | [`references/verified-library-catalog.md`](./references/verified-library-catalog.md) | 보유 도서 212권(`ISBN-13` 체크섬 100% 검증 + 판권 실물 OCR 25권) · 논문 13편(`DOI`/`arXiv`) · 전자책 9종 시계열 대장 |",
+        "| **핵심 문헌 읽기 노트** | [`references/README.md`](./references/README.md) | Chip Huyen *AI Engineering*(2025) 및 프롬프트 계층 설계 논문 9편 한국어 읽기 노트 (원문 PDF 미포함) |",
+        "| **완전성 · 정화 감사** | [`COVERAGE_AUDIT.md`](./COVERAGE_AUDIT.md) | 워크스페이스 전수 분류 누락 `0건` 검증 및 다계층 민감정보·개인정보 정화(Redaction) 통계 |",
+    ]
+    if include_global:
+        readme_lines.extend([
+            "| **프롬프트 시계열 원장** | [`prompt__EXTRACTED__ALL_PROMPTS_TIMELINE.md`](./prompt__EXTRACTED__ALL_PROMPTS_TIMELINE.md) | 도구·프로젝트 횡단 전체 사용자 프롬프트 시계열 통합본 |",
+            "| **정규화 데이터셋** | [`prompt__EXTRACTED__ALL_PROMPTS_DATASET.jsonl`](./prompt__EXTRACTED__ALL_PROMPTS_DATASET.jsonl) | 정화 완료된 전체 프롬프트 정규화 JSONL 데이터셋 |",
+        ])
+    readme_lines.extend([
+        "",
+        "## 📊 6대 수집 관점 요약",
+        "",
+        "| 관점 코드 | 관점 명칭 | 설명 | 파일 수 |",
+        "| :--- | :--- | :--- | ---: |",
+    ])
+    for cat_key, (cat_title, cat_desc) in CATEGORY_META.items():
+        count = sum(1 for i in items if i.category == cat_key)
+        readme_lines.append(f"| `{cat_key}` | {cat_title} | {cat_desc} | **{count:,}개** |")
+    readme_lines.extend([
+        "",
+        "## 🛡️ 공개 정화(Redaction) 및 저작권 원칙",
+        "",
+        "- **개인정보 · 시크릿 제로(Zero-Leak)**: 수집 과정에서 개인키·API 토큰·비공개 클라우드 링크·주민등록번호·연락처·증명서 번호·개인 이메일·로컬 호스트 계정명·사설 IP/MAC/VM 식별자·제3자 실명 및 비공개 기관명은 다계층 필터를 통해 자동 마스킹됩니다.",
+        "- **저작권 준수(Zero-Copyright-Leak)**: 도서·논문 원문 PDF/HTML 및 서적 목차 덤프는 수집에서 원천 차단되며, 공식 서지 식별자(`ISBN-13`·`DOI`·`arXiv`)와 직접 작성한 요약 노트만 수록합니다.",
+        "- **라이선스**: [`AGPL-3.0-only`](./LICENSE)",
+        "",
+    ])
+    (target_dir / "README.md").write_text("\n".join(readme_lines), encoding="utf-8")
+
+    src_license = Path(__file__).resolve().parent / "LICENSE"
+    dst_license = target_dir / "LICENSE"
+    if src_license.is_file() and not dst_license.is_file():
+        shutil.copy2(src_license, dst_license)
+
     return index_path
 
 
@@ -4030,14 +4098,14 @@ def _clean_previous_managed_files(target_dir: Path, manifest_path: Path, clean_a
             rf = ref_dir / ref_managed
             if rf.is_file():
                 rf.unlink()
-    for managed_md in ("DECISIONS_INDEX.md", "PROMPT_HIERARCHY.md", "COVERAGE_AUDIT.md"):
+    for managed_md in ("README.md", "DECISIONS_INDEX.md", "PROMPT_HIERARCHY.md", "COVERAGE_AUDIT.md"):
         mf = target_dir / managed_md
         if mf.is_file():
             mf.unlink()
 
     if clean_all:
         for existing in target_dir.iterdir():
-            if existing.name in {".git", ".gitignore", "references"}:
+            if existing.name in {".git", ".gitignore", "LICENSE", "references"}:
                 continue
             if existing.is_file():
                 existing.unlink()
