@@ -6,7 +6,7 @@
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-11-06'
-# updated_date: '2026-11-30'
+# updated_date: '2026-12-04'
 # ---
 # [설계 메모]
 # 기존 배너 정보: File Name = central-docs-collector.py, Author = coralstay, Updated At = 2026-10-29.
@@ -176,6 +176,12 @@
 # │ TRIVIAL_CLI_COMMANDS         │ set[str]                │ 프롬프트 추출 시 제외할 단순 CLI 명령어 집합   │
 # │ SYSTEM_INTERRUPT_MARKERS     │ set[str]                │ 사용자 중단([Request interrupted...]) 마커 집합│
 # │ INTERNAL_MESSAGE_PREFIXES    │ tuple[str, ...]         │ 서브에이전트/UDS/bash출력 내부 메시지 접두사   │
+# │ REDACTION_CONFIG_PATH        │ Path                    │ 로컬 비공개 사용자 정의 마스킹 사전 JSON 경로  │
+# │ PUBLIC_BLOCKED_FILENAMES     │ set[str]                │ 저작권·민감 원문 아티팩트 수집 차단 파일명 집합│
+# │ PUBLIC_BLOCKED_PATH_TOKENS   │ tuple[str, ...]         │ 민감 스크래치·저작권 목차 브레인 경로 차단 토큰│
+# │ SAFE_EMAIL_DOMAINS           │ tuple[str, ...]         │ 마스킹에서 제외할 공개·로컬 안전 이메일 도메인 │
+# │ EMAIL_RE                     │ re.Pattern[str]         │ 개인 이메일 주소 탐지 및 비식별화 정규식       │
+# │ REDACTION_PATTERNS           │ tuple[tuple, ...]       │ 시크릿·PII·Drive링크·사설IP·비속어 정화 패턴표 │
 # │ CollectedItem                │ @dataclass              │ 수집된 개별 파일의 메타데이터 및 원본 매핑 모델│
 # │ PromptRecord                 │ @dataclass              │ 추출된 단일 사용자 프롬프트의 시계열·출처 모델 │
 # └──────────────────────────────┴─────────────────────────┴────────────────────────────────────────────────┘
@@ -188,7 +194,12 @@
 # │ 함수 시그니처                               │ 핵심 역할 요약                                            │
 # ├─────────────────────────────────────────────┼───────────────────────────────────────────────────────────┤
 # │ _nfc(text) -> str                           │ macOS NFD/NFC 유니코드 차이를 NFC(완성형)로 일관 정규화   │
-# │ is_secret_or_blocked(path) -> bool          │ 시크릿(.env, 토큰, 인증서) 및 캐시/백업 파일 여부 판별    │
+# │ is_secret_or_blocked(path) -> bool          │ 시크릿·저작권·민감 스크래치 및 캐시/백업 파일 여부 판별   │
+# │ load_custom_redaction_rules(path) -> list   │ 로컬 비공개 JSON 사전에서 제3자실명·기업명 치환 규칙 로드 │
+# │ _mask_home_username(text) -> str            │ 로컬 OS 계정명 및 홈 절대경로를 공개 안전 형태로 정규화   │
+# │ sanitize_public_text(text, ...) -> str      │ 다계층 법적위험·개인정보·시크릿·비속어 텍스트 정화 필터   │
+# │ _sanitize_json_value(val, ...) -> object    │ JSON/JSONL 구조를 깨뜨리지 않고 내부 문자열만 재귀 정화   │
+# │ sanitize_collected_file(...) -> None        │ 확장자별로 원본 무수정 상태에서 수집 사본만 정화 기록     │
 # │ should_skip_path(path, root) -> bool        │ 제외 대상 디렉터리(EXCLUDED_DIR_NAMES) 하위 경로인지 판별 │
 # │ detect_project_name(path, root) -> str      │ 워크스페이스 파일의 소속 프로젝트명(예: freeride/...) 추론│
 # │ build_flat_filename(...) -> str             │ 출처가 드러나는 240B 이하 평탄화 파일명 생성 및 UUID 축약 │
@@ -470,6 +481,110 @@ INTERNAL_MESSAGE_PREFIXES: tuple[str, ...] = (
     "<INSTRUCTIONS>",
     "<collaboration_mode>",
     "# AGENTS.md instructions for ",
+)
+
+# 1-6b. 공개 대비 법적위험·개인정보·저작권·보안 다계층 정화 필터 설정  # ---- 23
+REDACTION_CONFIG_PATH: Path = Path.home() / ".config" / "coralstay" / "central-docs-redaction.json"
+
+PUBLIC_BLOCKED_FILENAMES: set[str] = {
+    "books_overview_and_tocs.md",
+    "books_overview_and_tocs.md.metadata.json",
+    "deep_people_science_mine.md",
+    "clean_timeline_exact_lines.md",
+    "central-docs-redaction.json",
+    "patterns.sh",
+    "biblio_lookup_cache.json",
+    "local_pdf_colophons.json",
+    "verified_234_results.json",
+}
+
+PUBLIC_BLOCKED_PATH_TOKENS: tuple[str, ...] = (
+    "cbfbdc01",
+    "771eb024",
+    "subagent_outputs",
+)
+
+SAFE_EMAIL_DOMAINS: tuple[str, ...] = (
+    "users.noreply.github.com",
+    "example.com",
+    "example.org",
+    "local",
+    "localhost",
+    "coralstay.dev",
+    "anthropic.com",
+)
+
+EMAIL_RE: re.Pattern[str] = re.compile(r"\b([A-Za-z0-9._%+-]+)@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
+
+REDACTION_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
+    (
+        "PRIVATE_KEY",
+        re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----", re.DOTALL),
+        "[REDACTED_PRIVATE_KEY]",
+    ),
+    (
+        "API_SECRET",
+        re.compile(
+            r"\b(?:AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z\-_]{35}|GOCSPX-[0-9A-Za-z\-_]{20,}"
+            r"|sk-(?:proj-|ant-)?[A-Za-z0-9\-_]{20,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}"
+            r"|github_pat_[A-Za-z0-9_]{30,}|xox[baprs]-[A-Za-z0-9\-]{10,}|glpat-[A-Za-z0-9\-_]{20,})\b"
+        ),
+        "[REDACTED_API_KEY]",
+    ),
+    (
+        "URL_BASIC_AUTH",
+        re.compile(r"(https?://)([^/\s:@\"'`]+):([^/\s@\"'`]+)@"),
+        r"\1[REDACTED_AUTH]@",
+    ),
+    (
+        "BEARER_JWT",
+        re.compile(r"\bBearer\s+eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+"),
+        "Bearer [REDACTED_JWT]",
+    ),
+    (
+        "GENERIC_KEY_ASSIGN",
+        re.compile(
+            r"((?:SonarCloud\s+|이슈\s*)?\b(?:api[_-]?key|client[_-]?secret|access[_-]?token|auth[_-]?token|secret[_-]?key|key)\s*[:=]\s*['\"]?)"
+            r"[A-Za-z0-9_\-]{18,}(['\"]?)",
+            re.IGNORECASE,
+        ),
+        r"\1[REDACTED_KEY]\2",
+    ),
+    (
+        "GDRIVE_PRIVATE_URL",
+        re.compile(r"https?://drive\.google\.com/(?:file/d/|drive/folders/|open\?id=)[A-Za-z0-9_\-]+(?:/[^\s)\"'>\]]*)?"),
+        "[REDACTED_GDRIVE_URL]",
+    ),
+    (
+        "GDRIVE_ENV_ID",
+        re.compile(r"\b(GOOGLE_DRIVE_FOLDER_ID\s*=\s*['\"]?)[A-Za-z0-9_\-]{15,}(['\"]?)"),
+        r"\1[REDACTED_DRIVE_ID]\2",
+    ),
+    (
+        "PII_RRN",
+        re.compile(r"(?<!\d)\d{6}-[1-8]\d{6}(?!\d)"),
+        "[REDACTED_RRN]",
+    ),
+    (
+        "PII_PHONE",
+        re.compile(r"(?<!\d)01[016789]-\d{3,4}-\d{4}(?!\d)"),
+        "[REDACTED_PHONE]",
+    ),
+    (
+        "PII_CERT_NO",
+        re.compile(r"\b(?:\d{4}-\d{3}-\d{4}-\d{3}|[A-Z0-9]{4}-[A-Z0-9]{5}-[A-Z0-9]{4,5}(?:-[A-Z0-9]{3,5})?|ADsP-\d{4,}|SQLD-\d{4,})\b"),
+        "[REDACTED_CERT_NO]",
+    ),
+    (
+        "PRIVATE_IPV4",
+        re.compile(r"(?<![\d.])(?:192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})(?![\d./])"),
+        "[PRIVATE_IP]",
+    ),
+    (
+        "PROFANITY",
+        re.compile(r"(?:\uc528\ubc1c|\uc2dc\ubc1c|\uc528\ubc14|\ubcd1\uc2e0|\uac1c\uc0c8\ub07c|\uc886\uac19[\uac00-\ud7a3]*|\uc886)"),
+        "[감정표현_정제]",
+    ),
 )
 
 # DECISIONS_INDEX.md 및 by-repo/<저장소>/decisions/에 모을 핵심 의사결정·규칙·메모리·플랜·마찰 세부분류
@@ -858,16 +973,18 @@ def _nfc(text: str) -> str:
 def is_secret_or_blocked(path: Path) -> bool:
     """
     역할:
-        주어진 파일이 시크릿/인증 토큰이거나 백업·바이너리 캐시 파일인지 검사하여 수집을 차단합니다.
+        주어진 파일이 시크릿/인증 토큰이거나 저작권·민감 원문 아티팩트, 백업·바이너리 캐시 파일인지 검사하여 수집을 차단합니다.
     매개변수:
         path (Path): 검사할 대상 파일 경로
     반환값:
-        bool: 차단 대상(시크릿/캐시)이면 True, 안전한 파일이면 False
+        bool: 차단 대상(시크릿/저작권/캐시)이면 True, 안전한 파일이면 False
     """
     name = _nfc(path.name)
     lower_name = name.lower()
 
     if name in SECRET_FILE_NAMES or lower_name in SECRET_FILE_NAMES:
+        return True
+    if name in PUBLIC_BLOCKED_FILENAMES or lower_name in PUBLIC_BLOCKED_FILENAMES:
         return True
     if any(lower_name.endswith(sfx) for sfx in SECRET_SUFFIXES):
         return True
@@ -875,7 +992,192 @@ def is_secret_or_blocked(path: Path) -> bool:
         return True
     if lower_name.startswith(".env.") and lower_name != ".env.example":
         return True
+    norm_parts = {_nfc(p) for p in path.parts}
+    if any(tok in norm_parts for tok in PUBLIC_BLOCKED_PATH_TOKENS):
+        return True
+    if any(p.startswith(("cbfbdc01-", "771eb024-")) for p in norm_parts):
+        return True
+    if "scratch" in norm_parts and lower_name.startswith(("audit_", "check_", "test_biblio", "test_aladin", "inspect_")):
+        return True
     return name.startswith((".DS_Store", "._"))
+
+
+def load_custom_redaction_rules(config_path: Path | None = None) -> list[tuple[str, str, str]]:  # ---- 24
+    """
+    역할:
+        로컬 비공개 설정 파일(`~/.config/coralstay/central-docs-redaction.json` 또는
+        `CENTRAL_DOCS_REDACTION_FILE` 환경변수)에서 제3자 실명·기업명·구 계정명 치환 규칙을 로드합니다.
+        공개 저장소 소스 코드 자체에 민감 실명 문자열을 하드코딩하지 않기 위한 분리 계층입니다.
+    반환값:
+        list[tuple[str, str, str]]: 길이 내림차순 정렬된 `(카테고리, 원본단어, 치환문자열)` 리스트
+    """
+    env_override = os.environ.get("CENTRAL_DOCS_REDACTION_FILE", "").strip()
+    cfg = config_path or (Path(env_override).expanduser() if env_override else REDACTION_CONFIG_PATH)
+    if not cfg.is_file():
+        return []
+    rules: list[tuple[str, str, str]] = []
+    with contextlib.suppress(OSError, json.JSONDecodeError, ValueError, TypeError, AttributeError):
+        data = json.loads(cfg.read_text(encoding="utf-8"))
+        for group in data.get("rules", []):
+            cat = _nfc(str(group.get("category") or "CUSTOM_TERM"))
+            repl = _nfc(str(group.get("replacement") or "[REDACTED]"))
+            for term in group.get("terms", []):
+                t_str = _nfc(str(term or "").strip())
+                if t_str:
+                    rules.append((cat, t_str, repl))
+    rules.sort(key=lambda item: len(item[1]), reverse=True)
+    return rules
+
+
+def _mask_home_username(text: str, for_uri: bool = False) -> str:
+    """
+    역할:
+        실행 호스트의 로컬 OS 계정명(`/Users/<account>` 및 `-Users-<account>-`)을 공개 안전 표기로 치환합니다.
+        테스트 픽스처 계정명(`root`, `user`, `test`, `coralstay`)은 변경하지 않습니다.
+    """
+    if not text:
+        return text
+    home_dir = _nfc(str(Path.home()))
+    home_user = _nfc(Path.home().name)
+    if not home_user or home_user in {"root", "user", "test", "coralstay"}:
+        return text
+    home_slug = home_user.replace("_", "-")
+    out = text
+    out = out.replace(f"file://{home_dir}", "file:///Users/coralstay")
+    if for_uri:
+        out = out.replace(home_dir, "/Users/coralstay")
+    else:
+        out = out.replace(f"{home_dir}/", "~/")
+        if out == home_dir:
+            out = "~"
+        else:
+            out = out.replace(home_dir, "~")
+    out = out.replace(f"-Users-{home_slug}-", "").replace(f"-Users-{home_user}-", "")
+    out = out.replace(f"-Users-{home_slug}", "coralstay").replace(f"-Users-{home_user}", "coralstay")
+    out = out.replace(home_user, "coralstay")
+    if home_slug != home_user:
+        out = out.replace(home_slug, "coralstay")
+    return out
+
+
+def sanitize_public_text(
+    text: str,
+    custom_rules: list[tuple[str, str, str]] | None = None,
+    stats: dict[str, int] | None = None,
+) -> str:
+    """
+    역할:
+        수집 문서 및 프롬프트 텍스트에서 공개 시 문제가 될 수 있는 7대 위험 요소
+        (제3자 실명/타겟 기업 사전, 개인키/API 시크릿, 비공개 Drive 링크, 주민번호/전화번호/증명서번호,
+        개인 이메일, 사설망 호스트 IP, 비속어, 로컬 OS 계정명)를 일괄 정화합니다.
+    """
+    if not text:
+        return text
+    out = _nfc(text)
+
+    if custom_rules:
+        for cat, term, repl in custom_rules:
+            cnt = out.count(term)
+            if cnt > 0:
+                out = out.replace(term, repl)
+                if stats is not None:
+                    stats[cat] = stats.get(cat, 0) + cnt
+
+    for cat, pattern, repl in REDACTION_PATTERNS:
+        out, n_subs = pattern.subn(repl, out)
+        if n_subs > 0 and stats is not None:
+            stats[cat] = stats.get(cat, 0) + n_subs
+
+    def _replace_email(match: re.Match[str]) -> str:
+        domain = match.group(2).lower()
+        if (
+            domain in SAFE_EMAIL_DOMAINS
+            or domain.endswith((".example.com", ".noreply.github.com", ".local"))
+        ):
+            return match.group(0)
+        if stats is not None:
+            stats["PII_EMAIL"] = stats.get("PII_EMAIL", 0) + 1
+        return "[REDACTED_EMAIL]"
+
+    out = EMAIL_RE.sub(_replace_email, out)
+
+    masked_home = _mask_home_username(out, for_uri=False)
+    if masked_home != out and stats is not None:
+        stats["LOCAL_HOST_USER"] = stats.get("LOCAL_HOST_USER", 0) + 1
+    return masked_home
+
+
+def _sanitize_json_value(
+    val: object,
+    custom_rules: list[tuple[str, str, str]],
+    stats: dict[str, int],
+) -> object:
+    """
+    역할:
+        JSON/JSONL 객체 내부의 문자열 값과 키만 재귀적으로 정화하여 유효한 JSON 문법을 100% 유지합니다.
+    """
+    if isinstance(val, str):
+        return sanitize_public_text(val, custom_rules=custom_rules, stats=stats)
+    if isinstance(val, list):
+        return [_sanitize_json_value(x, custom_rules, stats) for x in val]
+    if isinstance(val, dict):
+        return {
+            (sanitize_public_text(k, custom_rules=custom_rules, stats=stats) if isinstance(k, str) else k): _sanitize_json_value(v, custom_rules, stats)
+            for k, v in val.items()
+        }
+    return val
+
+
+def sanitize_collected_file(
+    src_path: Path,
+    dst_path: Path,
+    custom_rules: list[tuple[str, str, str]],
+    stats: dict[str, int],
+    is_self_script: bool = False,
+) -> None:
+    """
+    역할:
+        원본 파일(`src_path`)은 일절 수정하지 않고, 중앙 저장소 사본(`dst_path`)을 기록할 때만
+        파일 형식(`.jsonl`, `.json`, 일반 텍스트/마크다운)에 맞춰 다계층 정화 필터를 적용합니다.
+    """
+    if is_self_script:
+        shutil.copy2(src_path, dst_path)
+        return
+
+    ext = src_path.suffix.lower()
+    try:
+        raw_text = src_path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        shutil.copy2(src_path, dst_path)
+        return
+
+    if ext == ".jsonl":
+        out_lines: list[str] = []
+        for line in raw_text.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                parsed = json.loads(stripped)
+                cleaned_obj = _sanitize_json_value(parsed, custom_rules, stats)
+                out_lines.append(json.dumps(cleaned_obj, ensure_ascii=False))
+            except json.JSONDecodeError:
+                out_lines.append(sanitize_public_text(stripped, custom_rules=custom_rules, stats=stats))
+        dst_path.write_text("\n".join(out_lines) + ("\n" if out_lines else ""), encoding="utf-8")
+        return
+
+    if ext == ".json":
+        try:
+            parsed_json = json.loads(raw_text)
+            cleaned_json = _sanitize_json_value(parsed_json, custom_rules, stats)
+            dst_path.write_text(json.dumps(cleaned_json, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            return
+        except json.JSONDecodeError:
+            pass
+
+    cleaned_text = sanitize_public_text(raw_text, custom_rules=custom_rules, stats=stats)
+    dst_path.write_text(cleaned_text, encoding="utf-8")
+    shutil.copystat(src_path, dst_path)
 
 
 def should_skip_path(path: Path, root: Path) -> bool:
@@ -948,6 +1250,7 @@ def build_flat_filename(
     """
     clean_rel = _nfc(display_rel_path).removeprefix("~/").lstrip("/")
     clean_rel = clean_rel.replace(".claude/", "claude/").replace(".gemini/", "gemini/")
+    clean_rel = _mask_home_username(clean_rel, for_uri=False)
     if origin_scope.startswith("global-") and not display_rel_path.startswith("~/"):
         clean_rel = f"{origin_scope}/{clean_rel}"
     raw_parts = [part for part in clean_rel.split("/") if part]
@@ -1984,13 +2287,19 @@ def _to_file_uri(path_or_str: Path | str) -> str:
     """
     역할:
         파일 경로 내에 공백이나 괄호가 포함되어 있어도 CommonMark / GFM 마크다운 링크(`[...](file://...)`)가
-        깨지지 않도록 공백 등을 퍼센트 인코딩(`%20`)한 `file://` URI를 반환합니다.
+        깨지지 않도록 공백 등을 퍼센트 인코딩(`%20`)한 `file://` URI를 반환하며, 로컬 OS 계정명을 비식별화합니다.
     매개변수:
         path_or_str (Path | str): 변환할 절대 경로
     반환값:
         str: `file:///...` 형태의 마크다운 안전 URI 문자열
     """
-    raw = _nfc(str(path_or_str)).replace(" ", "%20").replace("(", "%28").replace(")", "%29")
+    raw_in = _nfc(str(path_or_str))
+    if raw_in.startswith("~/"):
+        raw_in = "/Users/coralstay/" + raw_in[2:]
+    elif raw_in == "~":
+        raw_in = "/Users/coralstay"
+    masked = _mask_home_username(raw_in, for_uri=True)
+    raw = masked.replace(" ", "%20").replace("(", "%28").replace(")", "%29")
     return f"file://{raw}"
 
 
@@ -2023,7 +2332,12 @@ def _wrap_markdown_code_block(text: str, lang: str = "text") -> list[str]:
     return [f"{fence}{lang}", text, fence]
 
 
-def write_codex_memories_goals_archive(target_dir: Path) -> list[CollectedItem]:
+def write_codex_memories_goals_archive(
+    target_dir: Path,
+    sanitize: bool = True,
+    custom_rules: list[tuple[str, str, str]] | None = None,
+    redaction_stats: dict[str, int] | None = None,
+) -> list[CollectedItem]:
     """
     역할:
         `~/.codex/memories_1.sqlite`(`stage1_outputs`)와 `~/.codex/goals_1.sqlite`(`thread_goals`)의
@@ -2058,12 +2372,14 @@ def write_codex_memories_goals_archive(target_dir: Path) -> list[CollectedItem]:
     else:
         for tid, raw_mem, summary, gen_at in mem_rows:
             ts_iso, _ = _parse_timestamp(gen_at, 0.0)
+            s_txt = sanitize_public_text(str(summary), custom_rules, redaction_stats) if sanitize else str(summary)
+            m_txt = sanitize_public_text(str(raw_mem), custom_rules, redaction_stats) if sanitize else str(raw_mem)
             lines.extend([
                 f"### Thread `{tid}` (`{ts_iso}`)",
                 "",
-                f"- **요약**: {summary}",
+                f"- **요약**: {s_txt}",
                 "",
-                *_wrap_markdown_code_block(str(raw_mem), "text"),
+                *_wrap_markdown_code_block(m_txt, "text"),
                 "",
             ])
 
@@ -2073,7 +2389,8 @@ def write_codex_memories_goals_archive(target_dir: Path) -> list[CollectedItem]:
     else:
         lines.extend(["| Thread ID | Goal ID | 상태 | 목표 |", "| :--- | :--- | :--- | :--- |"])
         for tid, gid, obj_txt, status in goal_rows:
-            lines.append(f"| `{tid}` | `{gid}` | `{status}` | {_escape_md_table(str(obj_txt))} |")
+            o_clean = sanitize_public_text(str(obj_txt), custom_rules, redaction_stats) if sanitize else str(obj_txt)
+            lines.append(f"| `{tid}` | `{gid}` | `{status}` | {_escape_md_table(o_clean)} |")
 
     out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     stat = out_path.stat()
@@ -2083,7 +2400,7 @@ def write_codex_memories_goals_archive(target_dir: Path) -> list[CollectedItem]:
             subcategory="codex-memory-goal",
             project="global-codex",
             origin_scope="global-codex",
-            source_path=str(CODEX_HOME),
+            source_path=_mask_home_username(str(CODEX_HOME)) if sanitize else str(CODEX_HOME),
             display_rel_path="~/.codex/{memories_1,goals_1}.sqlite",
             flat_filename=out_path.name,
             extension=".md",
@@ -2254,7 +2571,7 @@ def write_extracted_prompt_archives(target_dir: Path, records: list[PromptRecord
                 subcategory=subcat,
                 project="extracted-prompts",
                 origin_scope="extracted-prompts",
-                source_path=str(fpath),
+                source_path=_mask_home_username(str(fpath)),
                 display_rel_path=disp_rel,
                 flat_filename=fpath.name,
                 extension=fpath.suffix.lower(),
@@ -2619,7 +2936,7 @@ def write_by_repo_structure_and_decisions_index(  # ---- 16
         "# 🧭 저장소별 결정사항 & 프롬프트 통합 인덱스 (`DECISIONS_INDEX`)",
         "",
         f"- **최종 갱신**: `{now_str}`",
-        f"- **스캔 워크스페이스**: `{workspace_root}`",
+        f"- **스캔 워크스페이스**: `{_mask_home_username(str(workspace_root))}`",
         f"- **프롬프트·컨텍스트 계층 가이드**: [`PROMPT_HIERARCHY.md`]({_to_file_uri(target_dir / 'PROMPT_HIERARCHY.md')})",
         f"- **누락 감사 리포트**: [`COVERAGE_AUDIT.md`]({_to_file_uri(target_dir / 'COVERAGE_AUDIT.md')})",
         f"- **저장소별 정리 디렉터리**: [`by-repo/`]({_to_file_uri(by_repo_dir)}) (**{len(all_buckets)}개** 버킷)",
@@ -2692,16 +3009,38 @@ def _link_or_copy(src: Path, dst: Path) -> None:
         shutil.copy2(src, dst)
 
 
-def write_references_directory(target_dir: Path) -> Path:
+def write_references_directory(target_dir: Path, workspace_root: Path | None = None) -> Path:
     """
     역할:
         `~/central-docs/references/` 디렉터리를 생성하고 Chip Huyen 공식 링크 전수 모음
         (`chip-huyen-ai-engineering.md`), 핵심 학술 논문 모음(`prompt-hierarchy-papers.md`),
+        234권 서지 검증 대장(`verified-library-catalog.md`, 존재 시 자동 동기화),
         레퍼런스 목차(`README.md`)를 저장합니다. 사용자가 추가한 커스텀 파일은 건드리지 않습니다.
     """
     ref_dir = target_dir / "references"
     ref_dir.mkdir(parents=True, exist_ok=True)
     now_str = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
+
+    ws_base = workspace_root or DEFAULT_WORKSPACE_DIR
+    verified_cat_candidates = [
+        ws_base.parent / "github-gardenning" / "prompt-methods" / "09-verified-234-library-isbn-and-provenance-ledger.md",
+        ws_base / "freeride" / "doctree" / "docs" / "VERIFIED_LIBRARY_CATALOG.md",
+    ]
+    verified_cat_dst = ref_dir / "verified-library-catalog.md"
+    for cand_src in verified_cat_candidates:
+        if cand_src.is_file():
+            cleaned_cat = sanitize_public_text(cand_src.read_text(encoding="utf-8"))
+            verified_cat_dst.write_text(cleaned_cat, encoding="utf-8")
+            break
+
+    notes_clean_dir = ref_dir / "papers" / "notes"
+    if notes_clean_dir.is_dir():
+        for nf_p in sorted(notes_clean_dir.glob("*.md")):
+            if nf_p.is_file():
+                orig_note = nf_p.read_text(encoding="utf-8")
+                clean_note = sanitize_public_text(orig_note)
+                if clean_note != orig_note:
+                    nf_p.write_text(clean_note, encoding="utf-8")
 
     # 1) chip-huyen-ai-engineering.md
     ch_lines: list[str] = [
@@ -2794,9 +3133,10 @@ def write_references_directory(target_dir: Path) -> Path:
     (ref_dir / "prompt-hierarchy-papers.md").write_text("\n".join(pp_lines), encoding="utf-8")
 
     # 3) references/README.md
+    managed_ref_names = {"README.md", "chip-huyen-ai-engineering.md", "prompt-hierarchy-papers.md", "verified-library-catalog.md"}
     custom_files = sorted(
         p for p in ref_dir.iterdir()
-        if p.is_file() and p.name not in {"README.md", "chip-huyen-ai-engineering.md", "prompt-hierarchy-papers.md"} and not p.name.startswith(".")
+        if p.is_file() and p.name not in managed_ref_names and not p.name.startswith(".")
     )
     rm_lines: list[str] = [
         "# 📖 Central Docs 레퍼런스 라이브러리 (`references/`)",
@@ -2811,13 +3151,19 @@ def write_references_directory(target_dir: Path) -> Path:
         "| :--- | :--- |",
         f"| [`chip-huyen-ai-engineering.md`]({_to_file_uri(ref_dir / 'chip-huyen-ai-engineering.md')}) | Chip Huyen *AI Engineering*(2025) 공식 도서·GitHub(`aie-book`)·블로그·Ch.5 추천 도구 링크 15종 및 자기 말 Ch.5–6 요약 |",
         f"| [`prompt-hierarchy-papers.md`]({_to_file_uri(ref_dir / 'prompt-hierarchy-papers.md')}) | 9종 핵심 문헌 요약표 · 정확한 라이선스 표기 · 원문 링크 · 자기 말 한글 읽기 노트 9편 직링크 |",
+    ]
+    if verified_cat_dst.is_file():
+        rm_lines.append(
+            f"| [`verified-library-catalog.md`]({_to_file_uri(verified_cat_dst)}) | 보유 도서·논문 234건 전수 `ISBN-13` / `DOI` / `arXiv` 체크섬·공인 서지 일치 검증 및 소장 시점 증빙 대장 |"
+        )
+    rm_lines.extend([
         "",
         "## 2. 연결된 프롬프트 계층 디렉터리",
         "",
         f"- 🏛️ **[프롬프트 5계층 디렉터리 (`prompt-hierarchy/`)]({_to_file_uri(target_dir / 'prompt-hierarchy')})**",
         f"- 📑 **[프롬프트 계층 요약 (`PROMPT_HIERARCHY.md`)]({_to_file_uri(target_dir / 'PROMPT_HIERARCHY.md')})**",
         "",
-    ]
+    ])
 
     if notes_dir.is_dir():
         note_list = sorted(p for p in notes_dir.iterdir() if p.is_file() and not p.name.startswith("."))
@@ -3114,15 +3460,16 @@ def generate_coverage_audit_markdown(  # ---- 20
     commits_by_repo: dict[str, list[dict[str, str]]],
     prev_stats: dict[str, int],
     include_global: bool = True,
+    redaction_stats: dict[str, int] | None = None,
 ) -> tuple[Path, list[str]]:
     """
     역할:
         워크스페이스 및 글로벌 AI 경로의 누락 여부(미분류 문서 0건 확인), Claude/Cursor TTL 보존 상태,
-        직전 스냅샷 대비 단조 증가 불변식(Monotonicity Guard)을 검증하여 `COVERAGE_AUDIT.md`를 생성합니다.
+        직전 스냅샷 대비 단조 증가 불변식(Monotonicity Guard) 및 다계층 민감정보 정화 집계를 `COVERAGE_AUDIT.md`로 생성합니다.
     """
     now_str = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
     audit_path = target_dir / "COVERAGE_AUDIT.md"
-    collected_resolved = {Path(it.source_path).resolve() for it in items if it.source_path}
+    collected_resolved = {Path(it.source_path).expanduser().resolve() for it in items if it.source_path}
     doc_exts = {".md", ".markdown", ".adoc", ".rst", ".org"}
 
     unclassified_docs: list[str] = []
@@ -3224,11 +3571,28 @@ def generate_coverage_audit_markdown(  # ---- 20
         "",
         "## 2. 워크스페이스 문서 커버리지 감사",
         "",
-        f"- **의도적 제외 (시크릿/차단 파일)**: `{excluded_secret_files:,}개` (보안 불변식 유지)",
+        f"- **의도적 제외 (시크릿/차단 파일)**: `{excluded_secret_files:,}개` (보안·저작권 불변식 유지)",
         f"- **의도적 제외 (노이즈·서적 실습·local 디렉터리 진입 차단)**: `{excluded_noise_docs:,}개` 폴더",
         f"- **미분류/잠재 누락 문서 (`.md/.adoc/.rst/.org`)**: **{len(unclassified_docs)}건**",
         "",
     ]
+
+    if redaction_stats is not None:
+        total_redacted = sum(redaction_stats.values())
+        lines.extend([
+            "## 3. 공개 대비 다계층 민감정보 · 법적위험 정화 감사 (Public Redaction Summary)",
+            "",
+            f"- **총 정화·치환 건수**: **{total_redacted:,}건** *(원본 파일은 무수정 보존, 수집본·프롬프트에만 적용)*",
+            "",
+        ])
+        if redaction_stats:
+            lines.extend([
+                "| 필터 카테고리 | 치환 건수 |",
+                "| :--- | ---: |",
+            ])
+            for r_cat, r_cnt in sorted(redaction_stats.items()):
+                lines.append(f"| `{r_cat}` | {r_cnt:,} |")
+            lines.append("")
 
     if warnings:
         lines.extend(["## ⚠️ 경고 목록", ""])
@@ -3510,9 +3874,9 @@ def generate_index_markdown(
         "# 🗂️ 소프트웨어 엔지니어링 & AI 에이전트 중앙 지식/결정/프롬프트 저장소",
         "",
         f"- **최종 갱신**: `{now_str}`",
-        f"- **스캔 워크스페이스**: `{workspace_root}`",
+        f"- **스캔 워크스페이스**: `{_mask_home_username(str(workspace_root))}`",
         f"- **글로벌 스캔 경로**: {global_desc}",
-        f"- **중앙 수집 폴더**: `{target_dir}`",
+        f"- **중앙 수집 폴더**: `{_mask_home_username(str(target_dir))}`",
         f"- **총 수집 파일 수**: **{len(items):,}개** (마크다운 `{md_total:,}개` / 비-MD 설정·스크립트·로그 `{non_md_total:,}개`)",
         f"- **전수 추출된 고유 프롬프트**: **{prompt_count:,}건**",
         "",
@@ -3662,7 +4026,7 @@ def _clean_previous_managed_files(target_dir: Path, manifest_path: Path, clean_a
             shutil.rmtree(mdir)
     ref_dir = target_dir / "references"
     if ref_dir.is_dir():
-        for ref_managed in ("README.md", "chip-huyen-ai-engineering.md", "prompt-hierarchy-papers.md"):
+        for ref_managed in ("README.md", "chip-huyen-ai-engineering.md", "prompt-hierarchy-papers.md", "verified-library-catalog.md"):
             rf = ref_dir / ref_managed
             if rf.is_file():
                 rf.unlink()
@@ -3705,10 +4069,11 @@ def collect_all(  # ---- 12
     git_snapshot: bool = False,
     git_push: bool = False,
     notify: bool = False,
+    sanitize: bool = True,
 ) -> tuple[list[CollectedItem], int, Path, Path]:
     """
     역할:
-        타겟 경로 안전 검증, 워크스페이스 및 글로벌 AI 경로 스캔, 평탄화 파일 복사,
+        타겟 경로 안전 검증, 워크스페이스 및 글로벌 AI 경로 스캔, 평탄화 파일 복사(다계층 정화 포함),
         프롬프트 전수 추출, `INDEX.md` 및 `MANIFEST.json` 생성을 일괄 수행하는 핵심 파이프라인 함수입니다.
     매개변수:
         workspace_root (Path): 스캔할 워크스페이스 루트 경로 (예: ~/githubs)
@@ -3723,6 +4088,8 @@ def collect_all(  # ---- 12
     _validate_target_dir(workspace_root, target_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = target_dir / "MANIFEST.json"
+    custom_rules = load_custom_redaction_rules() if sanitize else []
+    redaction_stats: dict[str, int] = {}
     prev_stats: dict[str, int] = {}
     if not clean_all and manifest_path.is_file():
         try:
@@ -3762,7 +4129,8 @@ def collect_all(  # ---- 12
             continue
         seen_sources.add(resolved)
 
-        flat_name = build_flat_filename(category, origin_scope, display_rel_path)
+        safe_disp_rel = _mask_home_username(_nfc(display_rel_path)) if sanitize else _nfc(display_rel_path)
+        flat_name = build_flat_filename(category, origin_scope, safe_disp_rel)
         if flat_name in used_flat_names:
             short_hash = hashlib.sha1(str(resolved).encode("utf-8")).hexdigest()[:6]
             ext = Path(flat_name).suffix
@@ -3775,22 +4143,35 @@ def collect_all(  # ---- 12
 
         dest_path = target_dir / flat_name
         if resolved != dest_path.resolve():
-            shutil.copy2(resolved, dest_path)
+            if sanitize:
+                sanitize_collected_file(
+                    resolved,
+                    dest_path,
+                    custom_rules=custom_rules,
+                    stats=redaction_stats,
+                    is_self_script=(subcategory == "collector-script"),
+                )
+            else:
+                shutil.copy2(resolved, dest_path)
+
+        dest_stat = dest_path.stat()
+        safe_src_str = _mask_home_username(_nfc(str(resolved))) if sanitize else _nfc(str(resolved))
+        safe_proj_str = _mask_home_username(_nfc(project)) if sanitize else _nfc(project)
 
         collected_items.append(
             CollectedItem(
                 category=category,
                 subcategory=subcategory,
-                project=project,
+                project=safe_proj_str,
                 origin_scope=origin_scope,
-                source_path=_nfc(str(resolved)),
-                display_rel_path=_nfc(display_rel_path),
+                source_path=safe_src_str,
+                display_rel_path=safe_disp_rel,
                 flat_filename=flat_name,
                 extension=resolved.suffix.lower(),
-                size_bytes=stat.st_size,
+                size_bytes=dest_stat.st_size,
                 modified_at=datetime.fromtimestamp(stat.st_mtime, tz=UTC).astimezone().strftime("%Y-%m-%d %H:%M"),
-                sha256=compute_sha256(resolved),
-                hierarchy_layer=classify_hierarchy_layer(category, subcategory, display_rel_path),
+                sha256=compute_sha256(dest_path),
+                hierarchy_layer=classify_hierarchy_layer(category, subcategory, safe_disp_rel),
             )
         )
 
@@ -3798,9 +4179,18 @@ def collect_all(  # ---- 12
     prompt_records: list[PromptRecord] = []
     preserved_prompt_count = 0
     if include_global:
-        collected_items.extend(write_codex_memories_goals_archive(target_dir))
+        collected_items.extend(
+            write_codex_memories_goals_archive(
+                target_dir, sanitize=sanitize, custom_rules=custom_rules, redaction_stats=redaction_stats
+            )
+        )
         live_prompts = extract_all_prompt_records()
         prompt_records = extract_all_prompt_records(existing_records=existing_prompts)
+        if sanitize:
+            for rec in prompt_records:
+                rec.prompt_text = sanitize_public_text(rec.prompt_text, custom_rules=custom_rules, stats=redaction_stats)
+                rec.project = _mask_home_username(rec.project)
+                rec.source_path = _mask_home_username(rec.source_path)
         preserved_prompt_count = max(0, len(prompt_records) - len(live_prompts))
         collected_items.extend(write_extracted_prompt_archives(target_dir, prompt_records))
 
@@ -3814,6 +4204,13 @@ def collect_all(  # ---- 12
 
     # 워크스페이스 Git 저장소 커밋 이력 추출 (수동 + AI 커밋)
     commits_by_repo = extract_git_commit_logs(workspace_root)
+    if sanitize:
+        for clist in commits_by_repo.values():
+            for cm in clist:
+                cm["author"] = sanitize_public_text(cm["author"], custom_rules=custom_rules, stats=redaction_stats)
+                cm["subject"] = sanitize_public_text(cm["subject"], custom_rules=custom_rules, stats=redaction_stats)
+                cm["trailers"] = sanitize_public_text(cm["trailers"], custom_rules=custom_rules, stats=redaction_stats)
+                cm["repo_path"] = _mask_home_username(cm["repo_path"])
 
     # 저장소별 L0~L4 디렉터리(by-repo/), 완전성 감사, 레퍼런스, 통합 L0~L4 디렉터리(prompt-hierarchy/) 생성
     write_by_repo_structure_and_decisions_index(
@@ -3828,8 +4225,9 @@ def collect_all(  # ---- 12
         commits_by_repo=commits_by_repo,
         prev_stats=prev_stats,
         include_global=include_global,
+        redaction_stats=redaction_stats if sanitize else None,
     )
-    write_references_directory(target_dir)
+    write_references_directory(target_dir, workspace_root=workspace_root)
     write_prompt_hierarchy_directory(target_dir, collected_items, prompt_records, commits_by_repo)
     write_prompt_hierarchy_markdown(target_dir, collected_items, len(prompt_records), commits_by_repo)
 
@@ -3843,15 +4241,18 @@ def collect_all(  # ---- 12
     )
     decision_digest_count = sum(1 for i in collected_items if i.subcategory in DECISION_DIGEST_SUBCATS)
     total_commits = sum(len(v) for v in commits_by_repo.values())
+    ws_disp = _mask_home_username(str(workspace_root)) if sanitize else str(workspace_root)
+    tg_disp = _mask_home_username(str(target_dir)) if sanitize else str(target_dir)
     manifest_data = {
         "generated_at": datetime.now().astimezone().isoformat(),
-        "workspace_root": str(workspace_root),
-        "target_dir": str(target_dir),
+        "workspace_root": ws_disp,
+        "target_dir": tg_disp,
         "total_count": len(collected_items),
         "decision_digest_count": decision_digest_count,
         "extracted_prompt_count": len(prompt_records),
         "preserved_prompt_count": preserved_prompt_count,
         "git_commit_count": total_commits,
+        "redaction_stats": redaction_stats if sanitize else {},
         "counts_by_category": {
             cat: sum(1 for i in collected_items if i.category == cat)
             for cat in CATEGORY_META
@@ -4061,6 +4462,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="macOS launchd 백그라운드 에이전트 등록 상태 및 최근 로그 확인",
     )
     parser.add_argument(
+        "--no-sanitize",
+        action="store_true",
+        help="공개용 다계층 민감정보·법적위험 정화 필터를 비활성화하고 원본 그대로 수집",
+    )
+    parser.add_argument(
         "--launchd-interval",
         type=int,
         default=10800,
@@ -4126,6 +4532,7 @@ def main() -> None:
         git_snapshot=args.git_snapshot or args.git_push,
         git_push=args.git_push,
         notify=args.notify,
+        sanitize=not args.no_sanitize,
     )
 
     print("📊 [관점별 수집 현황]")
@@ -4247,3 +4654,11 @@ if __name__ == "__main__":  # pragma: no cover
 #   설명: --install-launchd/--uninstall-launchd/--launchd-status로 새 맥북에서도 단일 명령으로 백그라운드 스케줄러를
 #   설명: 재현·관리할 수 있으며, Private origin 원격이 연결된 경우 --git-push로 로컬 스냅샷을 무인 원격 백업할 수 있다.
 #   관련: LAUNCHD_LABEL, LAUNCH_AGENTS_DIR, install_launchd_agent(), uninstall_launchd_agent(), print_launchd_status()
+# 23 공개 대비 다계층 민감정보·법적위험·저작권 정화 규칙
+#   설명: 프롬프트 및 수집 문서를 공개 저장소로 내보낼 때 발생할 수 있는 개인키·API 시크릿·비공개 Google Drive 링크·
+#   설명: 주민등록번호/휴대전화/자격증번호·개인 이메일·사설망 호스트 IP·비속어·로컬 OS 계정명을 수집 사본에서만 정화한다.
+#   관련: REDACTION_PATTERNS, PUBLIC_BLOCKED_FILENAMES, sanitize_public_text(), sanitize_collected_file()
+# 24 로컬 비공개 치환 사전 분리
+#   설명: 제3자 실명이나 타겟 기업명 문자열을 공개 저장소 코드(central-docs-collector.py) 안에 직접 적으면 코드 자체가
+#   설명: 민감 문자열을 노출하게 되므로, git 외부 비공개 경로(~/.config/coralstay/central-docs-redaction.json)에서 읽는다.
+#   관련: REDACTION_CONFIG_PATH, load_custom_redaction_rules()

@@ -5,7 +5,7 @@
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-11-06'
-# updated_date: '2026-11-30'
+# updated_date: '2026-12-04'
 # ---
 # [설계 메모]
 # 기존 배너 정보: File Name = test_central_docs_collector.py.
@@ -15,6 +15,7 @@ from __future__ import annotations
 import ast
 import importlib.util
 import json
+import os
 import plistlib
 import sqlite3
 import subprocess
@@ -1145,6 +1146,83 @@ class TestFullCoverageEdgeCasesAndCLI(unittest.TestCase):
         ):
             collector.main()
         self.assertEqual(cm_st.exception.code, 0)
+
+    def test_public_redaction_and_legal_privacy_filters(self) -> None:
+        # 1) 저작권 목차 덤프 및 민감 스크래치 파일 차단 확인
+        self.assertTrue(collector.is_secret_or_blocked(Path("/gemini/brain/cbfbdc01/books_overview_and_tocs.md")))
+        self.assertTrue(collector.is_secret_or_blocked(Path("/gemini/brain/771eb024/scratch/subagent_outputs/Agent01.md")))
+        self.assertTrue(collector.is_secret_or_blocked(Path("/gemini/brain/conv-1/scratch/audit_temp.json")))
+        self.assertTrue(collector.is_secret_or_blocked(Path("/Users/u/.config/coralstay/central-docs-redaction.json")))
+
+        # 2) 로컬 비공개 사전 로드 + 7대 위험 요소 텍스트 정화 검증
+        cfg_file = self.root / "redaction.json"
+        cfg_file.write_text(
+            json.dumps(
+                {
+                    "rules": [
+                        {"category": "THIRD_PARTY_NAME", "terms": ["홍길동선임"], "replacement": "[제3자_인물]"},
+                        {"category": "TARGET_COMPANY", "terms": ["가상타겟주식회사"], "replacement": "[타겟_기업]"},
+                    ]
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        rules = collector.load_custom_redaction_rules(cfg_file)
+        stats: dict[str, int] = {}
+        dirty_sample = (
+            "담당 홍길동선임, 지원처 가상타겟주식회사, 연락처 010-9876-5432, 주민번호 950101-1234567, "
+            "개인메일 mypersonal@gmail.com, 공개메일 noreply@users.noreply.github.com, "
+            "증명서 0317-742-1234-567, ADsP-041099, 사설망 192.168.64.12 (단 CIDR 10.0.0.0/16 유지), "
+            "링크 https://drive.google.com/file/d/1aBcDeFgHiJkLmNoPqRsTuVwXyZ/view?usp=drivesdk, "
+            "키 AKIAIOSFODNN7EXAMPLE 및 SonarCloud key=AaBvdINs0XoH5EiaFqIG, "
+            "표현 \uc528\ubc1c 버그 수정"
+        )
+        cleaned = collector.sanitize_public_text(dirty_sample, custom_rules=rules, stats=stats)
+        self.assertIn("[제3자_인물]", cleaned)
+        self.assertIn("[타겟_기업]", cleaned)
+        self.assertIn("[REDACTED_PHONE]", cleaned)
+        self.assertIn("[REDACTED_RRN]", cleaned)
+        self.assertIn("[REDACTED_EMAIL]", cleaned)
+        self.assertIn("noreply@users.noreply.github.com", cleaned)
+        self.assertIn("[REDACTED_CERT_NO]", cleaned)
+        self.assertIn("[PRIVATE_IP]", cleaned)
+        self.assertIn("10.0.0.0/16", cleaned)
+        self.assertIn("[REDACTED_GDRIVE_URL]", cleaned)
+        self.assertIn("[REDACTED_API_KEY]", cleaned)
+        self.assertIn("[REDACTED_KEY]", cleaned)
+        self.assertIn("[감정표현_정제]", cleaned)
+        self.assertNotIn("홍길동선임", cleaned)
+        self.assertNotIn("mypersonal@gmail.com", cleaned)
+
+        # 3) JSON / JSONL 구조 보존 정화 및 234권 도서 대장 references 동기화 확인
+        cat_md = self._touch(
+            self.ws,
+            "freeride/doctree/docs/VERIFIED_LIBRARY_CATALOG.md",
+            "# Verified Catalog\n- 연락처 010-1111-2222\n",
+        )
+        self.assertTrue(cat_md.is_file())
+        jsonl_src = self._touch(
+            self.root,
+            "raw_hist.jsonl",
+            json.dumps({"display": "홍길동선임 mypersonal@gmail.com", "n": 1}, ensure_ascii=False) + "\n",
+        )
+        jsonl_dst = self.root / "clean_hist.jsonl"
+        collector.sanitize_collected_file(jsonl_src, jsonl_dst, custom_rules=rules, stats=stats)
+        parsed_line = json.loads(jsonl_dst.read_text(encoding="utf-8").strip())
+        self.assertEqual(parsed_line["display"], "[제3자_인물] [REDACTED_EMAIL]")
+
+        with (
+            mock.patch.dict(os.environ, {"CENTRAL_DOCS_REDACTION_FILE": str(cfg_file)}),
+            mock.patch.object(collector, "CLAUDE_HOME", self.root / "no-c"),
+            mock.patch.object(collector, "GEMINI_HOME", self.root / "no-g"),
+            mock.patch.object(collector, "CODEX_HOME", self.root / "no-x"),
+            mock.patch.object(collector, "CURSOR_HOME", self.root / "no-u"),
+        ):
+            collector.collect_all(self.ws, self.target, include_global=False, sanitize=True)
+        self.assertTrue((self.target / "references" / "verified-library-catalog.md").is_file())
+        flat_cat = (self.target / "design__freeride__doctree__docs__VERIFIED_LIBRARY_CATALOG.md").read_text(encoding="utf-8")
+        self.assertIn("[REDACTED_PHONE]", flat_cat)
 
 
 if __name__ == "__main__":
