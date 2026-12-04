@@ -2,7 +2,7 @@
 
 `~/githubs`(및 형제 `~/github-gardenning`) 워크스페이스의 설계·운영·보안·의사결정 문서·Git 커밋 이력과
 4대 글로벌 AI 경로(`~/.claude`, `~/.gemini`, `~/.codex`, `~/.cursor`)의 전역 규칙·메모리·플랜·스킬·훅·프롬프트 기록을
-[`~/central-docs`](file:///Users/flynn_macpro/central-docs)에 **평탄 사본 + L0~L4 프롬프트 계층 기반 `by-repo/<저장소>/` 트리**로 통합 수집하는 단일 Python CLI입니다.
+`~/central-docs`에 **평탄 사본 + L0~L4 프롬프트 계층 기반 `by-repo/<저장소>/` 트리**로 통합 수집하는 단일 Python CLI입니다.
 
 ## 주요 산출물 (`~/central-docs/`)
 
