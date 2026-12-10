@@ -6,7 +6,7 @@
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-11-06'
-# updated_date: '2026-12-04'
+# updated_date: '2026-12-10'
 # ---
 # [설계 메모]
 # 기존 배너 정보: File Name = central-docs-collector.py, Author = coralstay, Updated At = 2026-10-29.
@@ -183,8 +183,12 @@
 # │ EMAIL_RE                     │ re.Pattern[str]         │ 개인 이메일 주소 탐지 및 비식별화 정규식       │
 # │ REDACTION_PATTERNS           │ tuple[tuple, ...]       │ 시크릿·PII·Drive링크·사설IP·비속어 정화 패턴표 │
 # │ SHOWCASE_MAX_MD_BYTES        │ int                     │ prompts/ 분할 마크다운 최대 바이트 상한(380KB) │
+# │ TRAJECTORY_MAX_TOOL_OUTPUT_CHARS │ int                 │ L4 실행 궤적 도구 출력 요약 최대 문자 수(1200) │
+# │ TRAJECTORY_MAX_ARG_CHARS     │ int                     │ L4 실행 궤적 비명령 도구 인자 요약 상한(600)   │
+# │ READ_ONLY_BULK_TOOLS         │ set[str]                │ 본문 덤프 대신 1줄 요약할 대용량 읽기 도구 집합│
 # │ CollectedItem                │ @dataclass              │ 수집된 개별 파일의 메타데이터 및 원본 매핑 모델│
 # │ PromptRecord                 │ @dataclass              │ 추출된 단일 사용자 프롬프트의 시계열·출처 모델 │
+# │ TrajectoryEvent              │ @dataclass              │ L4 세션 대화·생성 프롬프트·도구 실행 1스텝 모델│
 # └──────────────────────────────┴─────────────────────────┴────────────────────────────────────────────────┘
 #
 # ==============================================================================
@@ -228,6 +232,11 @@
 # │ _write_jsonl_records(path, recs) -> int     │ PromptRecord 리스트를 UTF-8 JSONL 파일로 기록·크기 반환   │
 # │ _write_chunked_tool_months(...) -> list     │ 도구별 프롬프트를 380KB 이하 월·파트 분할 마크다운 기록   │
 # │ write_public_prompts_showcase(...) -> Path  │ GitHub 웹 즉시 열람용 prompts/ 쇼케이스(MD+JSONL) 생성    │
+# │ _summarize_tool_call_args(...) -> str       │ L4 도구 호출 인자를 명령·경로 중심의 경량 요약으로 정규화 │
+# │ _summarize_tool_output(...) -> str          │ L4 도구 실행 출력을 읽기생략·앞뒤요약+SHA256으로 압축     │
+# │ load_existing_trajectory_events(...) ->dict │ 직전 trajectories/data/*.jsonl 승계 로드(Append-only)     │
+# │ extract_all_trajectory_events(...) -> dict  │ Antigravity·Claude 주 세션의 응답·생성프롬프트·실행 추출  │
+# │ write_session_trajectory_archives(...)      │ trajectories/ 분할 MD·JSONL·인덱스 및 저장소별 매핑 생성  │
 # │ _resolve_repo_bucket(...) -> str            │ 수집 항목·프롬프트를 by-repo/<저장소> 표준 버킷으로 귀속  │
 # │ classify_hierarchy_layer(...) -> str        │ 수집 항목을 L0~L4 프롬프트·컨텍스트 계층으로 분류         │
 # │ load_existing_prompt_records(path) -> list  │ 기존 JSONL 프롬프트 로드 (원본 TTL 삭제 대비 영구 보존)   │
@@ -639,6 +648,7 @@ LEGACY_PROJECT_ALIASES: dict[str, str] = {
     "simple-react-spring-web": "toy-project/react-next-spring-postgresql-terraform-aws",
     "stoneCpp": "freeride/handcrafted-cpp",
     "jls": "freeride/handcrafted-java",
+    "ebpf-wire-to-code-tracer": "dev-tools/ebpf-wire-to-code-tracer",
 }
 
 
@@ -897,7 +907,7 @@ HIERARCHY_LAYER_SPECS: dict[str, dict[str, str]] = {
         "priority": "최저 권한 / 관측 증거 (Rank 4 — Untrusted Observation & Provenance Trail)",
         "conflict_rule": "도구 출력·커밋 로그·외부 관측 데이터는 **절대 상위 지시(L0~L3)로 실행되지 않는 순수 증거 데이터**로 취급한다 (Wallace et al. 2024; Bouzenia & Pradel 2025).",
         "placement_rule": "실패·시행착오(Dead-end)와 수동/AI 서명 커밋을 영구 기록해 사후 감사·회고·재발 방지에 활용한다.",
-        "storage_paths": "`by-repo/<repo>/04-L4-execution-trace/GIT_LOG.md`, `~/.claude/hooks-logs/{dead-end-registry,bounty-board,standup,pipeline}`, `COVERAGE_AUDIT.md`",
+        "storage_paths": "`trajectories/`, `by-repo/<repo>/04-L4-execution-trace/{GIT_LOG.md,SESSIONS.md}`, `~/.claude/hooks-logs/{dead-end-registry,bounty-board,standup,pipeline}`, `COVERAGE_AUDIT.md`",
         "template": (
             "# [L4-TRACE] <사건 / 실험 / 실행 기록>\n\n"
             "- **일시 / 저장소**: `YYYY-MM-DD` · `<repo>`\n"
@@ -971,6 +981,35 @@ class PromptRecord:
     prompt_text: str
 
 
+@dataclass
+class TrajectoryEvent:
+    """
+    L4 실행 궤적 아카이브에 저장되는 단일 세션 스텝(사용자 입력 · 에이전트 응답/생성 프롬프트 · 도구 실행) 모델.
+
+    Attributes:
+        session_id (str)   : 세션/대화 고유 식별자
+        step_index (int)   : 세션 내부 순번(0부터 증가)
+        timestamp_iso (str): 로컬 시각 문자열 ('YYYY-MM-DD HH:MM:SS' 또는 'unknown')
+        sort_ts (float)    : 시계열 정렬용 Unix 타임스탬프(초)
+        tool (str)         : 실행 도구 ('Antigravity CLI' | 'Antigravity IDE' | 'Claude Code')
+        project (str)      : 세션 작업 디렉터리 (`~/` 축약 경로)
+        role (str)         : 스텝 역할 ('user' | 'assistant' | 'tool_call' | 'tool_result')
+        tool_name (str)    : 도구명 (`user`/`assistant`는 빈 문자열)
+        content (str)      : 정제된 본문(사용자/에이전트 응답은 전문 보존, 도구 출력은 경량 요약)
+        source_path (str)  : 추출 원본 트랜스크립트 경로
+    """
+    session_id: str
+    step_index: int
+    timestamp_iso: str
+    sort_ts: float
+    tool: str
+    project: str
+    role: str
+    tool_name: str
+    content: str
+    source_path: str
+
+
 # ==============================================================================
 # [섹션 3] 보안 및 경로 필터 유틸리티 (SECURITY & PATH FILTERS)
 # ==============================================================================
@@ -985,6 +1024,8 @@ def _nfc(text: str) -> str:
     반환값:
         str: NFC 정규화된 문자열
     """
+    if text.isascii():
+        return text
     return unicodedata.normalize("NFC", text)
 
 
@@ -1060,6 +1101,8 @@ def _mask_home_username(text: str, for_uri: bool = False) -> str:
     if not home_user or home_user in {"root", "user", "test", "coralstay"}:
         return text
     home_slug = home_user.replace("_", "-")
+    if home_user not in text and home_slug not in text:
+        return text
     out = text
     out = out.replace(f"file://{home_dir}", "file:///Users/coralstay")
     if for_uri:
@@ -2871,6 +2914,782 @@ def write_public_prompts_showcase(
     return readme_path
 
 
+TRAJECTORY_MAX_TOOL_OUTPUT_CHARS: int = 1200  # L4 도구 실행 출력 요약 상한 (앞뒤 보존 + SHA-256)
+TRAJECTORY_MAX_ARG_CHARS: int = 600           # L4 비명령 도구 호출 인자 요약 상한
+READ_ONLY_BULK_TOOLS: set[str] = {
+    "read_file",
+    "Read",
+    "view_file",
+    "grep_search",
+    "Grep",
+    "find_by_name",
+    "Glob",
+}
+
+
+def _summarize_tool_call_args(tool_name: str, args: object) -> str:
+    """
+    역할:
+        L4 실행 궤적에 기록할 도구 호출 인자(`tool_calls[].args` / Claude `tool_use.input`)를
+        명령어·경로 중심의 경량 요약 문자열로 정규화합니다.
+        파일 전체 본문(`Content`, `Replacement`, `Target`)이 중복 저장되지 않도록 크기·줄 수 메타데이터로 치환합니다.
+    """
+    if not isinstance(args, dict):
+        raw = str(args or "").strip()
+        if len(raw) > TRAJECTORY_MAX_ARG_CHARS:
+            return raw[:TRAJECTORY_MAX_ARG_CHARS] + f" ... ({len(raw):,} chars)"
+        return raw
+
+    if tool_name in {"run_command", "Bash"}:
+        cmd = str(args.get("CommandLine") or args.get("command") or "").strip()
+        summary = str(args.get("toolSummary") or args.get("description") or "").strip()
+        bypass = bool(args.get("BypassSandbox", False))
+        parts: list[str] = []
+        if summary:
+            parts.append(f"[{summary}]")
+        if bypass:
+            parts.append("(BypassSandbox=true)")
+        if len(cmd) > 2000:
+            cmd = cmd[:1900] + f"\n... [중략: 전체 {len(cmd):,} chars]"
+        if cmd:
+            parts.append(f"$ {cmd}")
+        return "\n".join(parts) if parts else "(empty command)"
+
+    if tool_name in {"write_file", "Write"}:
+        path_s = str(args.get("Path") or args.get("file_path") or "")
+        body = str(args.get("Content") or args.get("content") or "")
+        body_bytes = len(body.encode("utf-8"))
+        body_lines = body.count("\n") + (1 if body else 0)
+        mode = "append" if args.get("Append") else ("overwrite" if args.get("Overwrite") else "create")
+        return f"path={path_s} | mode={mode} | {body_bytes:,} B ({body_lines:,}줄)"
+
+    if tool_name in {"edit_file", "Edit", "MultiEdit"}:
+        path_s = str(args.get("Path") or args.get("file_path") or "")
+        tgt = str(args.get("Target") or args.get("old_string") or "")
+        rep = str(args.get("Replacement") or args.get("new_string") or "")
+        return (
+            f"path={path_s} | target={len(tgt.encode('utf-8')):,} B "
+            f"-> replacement={len(rep.encode('utf-8')):,} B"
+        )
+
+    if tool_name in {"read_file", "Read", "view_file"}:
+        path_s = str(args.get("Path") or args.get("file_path") or "")
+        s_line = args.get("StartLine") or args.get("offset")
+        e_line = args.get("EndLine") or args.get("limit")
+        rng = f" (L{s_line}-{e_line})" if s_line is not None or e_line is not None else ""
+        return f"path={path_s}{rng}"
+
+    if tool_name in {"ask_question", "AskUserQuestion"}:
+        qs = args.get("questions")
+        if isinstance(qs, list) and qs:
+            q_texts = [str(q.get("question") or "") for q in qs if isinstance(q, dict)]
+            joined = " / ".join(t for t in q_texts if t)
+            return joined[:TRAJECTORY_MAX_ARG_CHARS] if joined else "ask_question"
+
+    if tool_name in {"invoke_subagent", "Task"}:
+        tname = str(args.get("TypeName") or args.get("subagent_type") or "")
+        role = str(args.get("Role") or args.get("description") or "")
+        prm = str(args.get("Prompt") or args.get("prompt") or "").strip()
+        if len(prm) > TRAJECTORY_MAX_ARG_CHARS:
+            prm = prm[:TRAJECTORY_MAX_ARG_CHARS] + f" ... ({len(prm):,} chars)"
+        return f"type={tname} | role={role}\n{prm}".strip()
+
+    if tool_name in {"search_web", "WebSearch"}:
+        q = str(args.get("query") or "")
+        dom = str(args.get("domain") or "")
+        return f"query={q}" + (f" | domain={dom}" if dom else "")
+
+    compact = json.dumps(args, ensure_ascii=False)
+    if len(compact) > TRAJECTORY_MAX_ARG_CHARS:
+        return compact[:TRAJECTORY_MAX_ARG_CHARS] + f" ... ({len(compact):,} chars)"
+    return compact
+
+
+def _summarize_tool_output(tool_name: str, raw_text: str) -> str:
+    """
+    역할:
+        L4 도구 실행 출력(`GENERIC`, `SYSTEM_MESSAGE`, `tool_result`)을 SHA-256 지문과 함께 경량화합니다.
+        - `READ_ONLY_BULK_TOOLS`(파일 읽기/검색)는 원문 중복 대신 1줄 크기·해시 메타데이터만 기록합니다.
+        - 실행 명령·검증 출력·사용자 응답은 `TRAJECTORY_MAX_TOOL_OUTPUT_CHARS` 이내면 전문, 초과 시 앞뒤 핵심 구간을 보존합니다.
+    """
+    text = _nfc(raw_text.strip())
+    if not text:
+        return ""
+    raw_bytes = text.encode("utf-8", errors="replace")
+    byte_len = len(raw_bytes)
+    line_cnt = text.count("\n") + 1
+    digest = hashlib.sha256(raw_bytes).hexdigest()[:12]
+
+    is_bulk_read_dump = (
+        tool_name in READ_ONLY_BULK_TOOLS
+        or ("\nShowing lines " in text[:260] and " of " in text[:260])
+        or text.startswith("Showing lines ")
+    )
+    if is_bulk_read_dump:
+        lbl = tool_name if tool_name in READ_ONLY_BULK_TOOLS else "read_file"
+        return f"[{lbl} 본문 생략: {byte_len:,} B / {line_cnt:,}줄 | sha256:{digest}]"
+
+    if len(text) <= TRAJECTORY_MAX_TOOL_OUTPUT_CHARS:
+        return text
+
+    head_len = int(TRAJECTORY_MAX_TOOL_OUTPUT_CHARS * 0.58)
+    tail_len = max(120, TRAJECTORY_MAX_TOOL_OUTPUT_CHARS - head_len - 80)
+    omitted = len(text) - head_len - tail_len
+    return (
+        f"{text[:head_len]}\n"
+        f"... [중략 {omitted:,} chars | 전체 {byte_len:,} B / {line_cnt:,}줄 | sha256:{digest}] ...\n"
+        f"{text[-tail_len:]}"
+    )
+
+
+def load_existing_trajectory_events(data_dir: Path) -> dict[str, list[TrajectoryEvent]]:
+    """
+    역할:
+        이전 수집에서 기록된 `trajectories/data/*.jsonl`을 미리 로드해
+        원본 트랜스크립트가 삭제(TTL 만료·클린업)되더라도 과거 세션 실행 궤적을 영구 보존(Append-only)합니다.
+    """
+    sessions: dict[str, list[TrajectoryEvent]] = {}
+    if not data_dir.is_dir():
+        return sessions
+    for jf in sorted(data_dir.glob("*.jsonl")):
+        if not jf.is_file():
+            continue
+        events: list[TrajectoryEvent] = []
+        try:
+            with jf.open("r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    with contextlib.suppress(json.JSONDecodeError, ValueError, TypeError, AttributeError):
+                        obj = json.loads(line)
+                        sid = str(obj.get("session_id") or jf.stem)
+                        content = str(obj.get("content") or "")
+                        role = str(obj.get("role") or "")
+                        if not role or not content:
+                            continue
+                        events.append(
+                            TrajectoryEvent(
+                                session_id=sid,
+                                step_index=int(obj.get("step_index") or 0),
+                                timestamp_iso=str(obj.get("timestamp_iso") or "unknown"),
+                                sort_ts=float(obj.get("sort_ts") or 0.0),
+                                tool=str(obj.get("tool") or "Unknown"),
+                                project=str(obj.get("project") or "unknown"),
+                                role=role,
+                                tool_name=str(obj.get("tool_name") or ""),
+                                content=content,
+                                source_path=str(obj.get("source_path") or str(jf)),
+                            )
+                        )
+        except OSError:
+            continue
+        if events:
+            sid_key = events[0].session_id
+            sessions[sid_key] = events
+    return sessions
+
+
+def extract_all_trajectory_events(
+    existing_sessions: dict[str, list[TrajectoryEvent]] | None = None,
+) -> dict[str, list[TrajectoryEvent]]:
+    """
+    역할:
+        Antigravity CLI/IDE 주 세션(`brain/<conv-id>/.system_generated/logs/transcript_full.jsonl`)과
+        Claude Code 주 세션(`~/.claude/projects/**/*.jsonl`)에서 사용자 입력, 에이전트 최종 응답·생성 프롬프트 전문,
+        그리고 도구 호출·실행 결과(L4 Execution Trace)를 전수 추출하고 직전 아카이브와 Append-only 병합합니다.
+        서브에이전트 전용 세션·차단 경로(`is_secret_or_blocked`)·임시 `/tmp` 워크스페이스는 제외합니다.
+    """
+    sessions: dict[str, list[TrajectoryEvent]] = {}
+
+    # 1) Antigravity CLI & IDE 주 세션 추출
+    if GEMINI_HOME.exists():
+        ws_re = re.compile(r"(?:Active Workspaces:\s*\n-\s*|Command Working Directory:\s*)(\S+)")
+        for agy_name, tool_label in (("antigravity-cli", "Antigravity CLI"), ("antigravity", "Antigravity IDE")):
+            agy_dir = GEMINI_HOME / agy_name
+            if not agy_dir.is_dir():
+                continue
+
+            conv_workspace_map: dict[str, str] = {}
+            hist_f = agy_dir / "history.jsonl"
+            if hist_f.is_file():
+                with hist_f.open("r", encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        with contextlib.suppress(json.JSONDecodeError, ValueError, TypeError, AttributeError):
+                            obj = json.loads(line)
+                            cid = str(obj.get("conversationId") or "")
+                            ws_val = str(obj.get("workspace") or "")
+                            if cid:
+                                conv_workspace_map[cid] = ws_val or conv_workspace_map.get(cid, "")
+
+            brain_dir = agy_dir / "brain"
+            if not brain_dir.is_dir():
+                continue
+
+            for conv_dir in sorted(brain_dir.iterdir()):
+                if not conv_dir.is_dir() or conv_dir.name.startswith("."):
+                    continue
+                logs_dir = conv_dir / ".system_generated" / "logs"
+                trans_file = logs_dir / "transcript_full.jsonl"
+                if not trans_file.is_file():
+                    trans_file = logs_dir / "transcript.jsonl"
+                if not trans_file.is_file() or is_secret_or_blocked(trans_file):
+                    continue
+
+                conv_id = conv_dir.name
+                mtime = trans_file.stat().st_mtime
+                conv_proj = conv_workspace_map.get(conv_id, "")
+                is_primary = conv_id in conv_workspace_map
+                saw_explicit_user = False
+                is_subagent = False
+                pending_tools: list[str] = []
+                raw_events: list[TrajectoryEvent] = []
+                seq = 0
+
+                with trans_file.open("r", encoding="utf-8", errors="replace") as f:
+                    for line_idx, line in enumerate(f):
+                        if not line.strip():
+                            continue
+                        with contextlib.suppress(json.JSONDecodeError, ValueError, TypeError, AttributeError):
+                            obj = json.loads(line)
+                            etype = str(obj.get("type") or "")
+                            src = str(obj.get("source") or "")
+                            raw_content = str(obj.get("content") or "")
+                            if not conv_proj and ("Active Workspaces:" in raw_content or "Command Working Directory:" in raw_content):
+                                m_ws = ws_re.search(raw_content)
+                                if m_ws:
+                                    conv_proj = m_ws.group(1)
+
+                            if line_idx == 0 and etype == "USER_INPUT":
+                                if src == "USER_EXPLICIT" and "<USER_REQUEST>" in raw_content:
+                                    saw_explicit_user = True
+                                elif not is_primary:
+                                    is_subagent = True
+                                    break
+
+                            ts_iso, sort_ts = _parse_timestamp(obj.get("created_at"), mtime)
+                            step_i = int(obj.get("step_index") if obj.get("step_index") is not None else seq)
+
+                            if etype == "CHECKPOINT":
+                                pending_tools.clear()
+                                continue
+
+                            if etype == "USER_INPUT":
+                                pending_tools.clear()
+                                if "<CONTEXT_SUMMARY>" in raw_content and "<USER_REQUEST>" not in raw_content:
+                                    continue
+                                if src == "USER_EXPLICIT":
+                                    saw_explicit_user = True
+                                m_req = USER_REQUEST_RE.search(raw_content)
+                                text = _nfc((m_req.group(1) if m_req else raw_content).strip())
+                                if not text or text.startswith(INTERNAL_MESSAGE_PREFIXES):
+                                    continue
+                                raw_events.append(
+                                    TrajectoryEvent(
+                                        session_id=conv_id,
+                                        step_index=step_i,
+                                        timestamp_iso=ts_iso,
+                                        sort_ts=sort_ts,
+                                        tool=tool_label,
+                                        project=conv_proj,
+                                        role="user",
+                                        tool_name="",
+                                        content=text,
+                                        source_path=str(trans_file),
+                                    )
+                                )
+                                seq += 1
+
+                            elif etype == "PLANNER_RESPONSE":
+                                resp_txt = _nfc(raw_content.strip())
+                                if resp_txt:
+                                    raw_events.append(
+                                        TrajectoryEvent(
+                                            session_id=conv_id,
+                                            step_index=step_i,
+                                            timestamp_iso=ts_iso,
+                                            sort_ts=sort_ts,
+                                            tool=tool_label,
+                                            project=conv_proj,
+                                            role="assistant",
+                                            tool_name="",
+                                            content=resp_txt,
+                                            source_path=str(trans_file),
+                                        )
+                                    )
+                                    seq += 1
+                                for tc in obj.get("tool_calls") or []:
+                                    if not isinstance(tc, dict):
+                                        continue
+                                    tname = str(tc.get("name") or "tool")
+                                    pending_tools.append(tname)
+                                    arg_summary = _summarize_tool_call_args(tname, tc.get("args"))
+                                    raw_events.append(
+                                        TrajectoryEvent(
+                                            session_id=conv_id,
+                                            step_index=step_i,
+                                            timestamp_iso=ts_iso,
+                                            sort_ts=sort_ts,
+                                            tool=tool_label,
+                                            project=conv_proj,
+                                            role="tool_call",
+                                            tool_name=tname,
+                                            content=arg_summary,
+                                            source_path=str(trans_file),
+                                        )
+                                    )
+                                    seq += 1
+
+                            elif etype in {"GENERIC", "SYSTEM_MESSAGE", "ERROR_MESSAGE"}:
+                                if "<CONTEXT_SUMMARY>" in raw_content:
+                                    continue
+                                if etype == "GENERIC":
+                                    tname = pending_tools.pop(0) if pending_tools else "tool"
+                                elif etype == "SYSTEM_MESSAGE":
+                                    tname = "background_task"
+                                else:
+                                    tname = "error"
+                                out_txt = _summarize_tool_output(tname, raw_content)
+                                if not out_txt:
+                                    continue
+                                raw_events.append(
+                                    TrajectoryEvent(
+                                        session_id=conv_id,
+                                        step_index=step_i,
+                                        timestamp_iso=ts_iso,
+                                        sort_ts=sort_ts,
+                                        tool=tool_label,
+                                        project=conv_proj,
+                                        role="tool_result",
+                                        tool_name=tname,
+                                        content=out_txt,
+                                        source_path=str(trans_file),
+                                    )
+                                )
+                                seq += 1
+
+                if is_subagent or (not is_primary and not saw_explicit_user) or not raw_events:
+                    continue
+                norm_proj = _normalize_project_label(conv_proj or f"~/.gemini/{agy_name}/brain/{conv_id[:8]}")
+                if norm_proj.startswith(("/private/tmp/", "/tmp/")):
+                    continue
+                for ev in raw_events:
+                    ev.project = norm_proj
+                sessions[conv_id] = raw_events
+
+    # 2) Claude Code 주 세션 추출 (~/.claude/projects/**/*.jsonl, 서브에이전트 제외)
+    claude_projects_dir = CLAUDE_HOME / "projects"
+    if claude_projects_dir.is_dir():
+        for jf in sorted(claude_projects_dir.rglob("*.jsonl")):
+            if (
+                not jf.is_file()
+                or "subagents" in jf.parts
+                or jf.name.startswith("agent-")
+                or is_secret_or_blocked(jf)
+            ):
+                continue
+            mtime = jf.stat().st_mtime
+            sess_id = jf.stem
+            last_cwd = "global-claude"
+            tool_id_map: dict[str, str] = {}
+            c_events: list[TrajectoryEvent] = []
+            seq = 0
+
+            with jf.open("r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if not line.strip():
+                        continue
+                    with contextlib.suppress(json.JSONDecodeError, ValueError, TypeError, AttributeError):
+                        obj = json.loads(line)
+                        if obj.get("cwd"):
+                            last_cwd = str(obj["cwd"])
+                        if obj.get("sessionId"):
+                            sess_id = str(obj["sessionId"])
+                        etype = str(obj.get("type") or "")
+                        ts_iso, sort_ts = _parse_timestamp(obj.get("timestamp"), mtime)
+                        msg = obj.get("message")
+                        if not isinstance(msg, dict):
+                            continue
+                        content = msg.get("content")
+
+                        if etype == "user" and not obj.get("isMeta"):
+                            utxt = _nfc(_extract_user_text_from_claude_message(msg).strip())
+                            if utxt and not utxt.startswith(INTERNAL_MESSAGE_PREFIXES) and utxt not in SYSTEM_INTERRUPT_MARKERS:
+                                c_events.append(
+                                    TrajectoryEvent(
+                                        session_id=sess_id,
+                                        step_index=seq,
+                                        timestamp_iso=ts_iso,
+                                        sort_ts=sort_ts,
+                                        tool="Claude Code",
+                                        project=last_cwd,
+                                        role="user",
+                                        tool_name="",
+                                        content=utxt,
+                                        source_path=str(jf),
+                                    )
+                                )
+                                seq += 1
+                            if isinstance(content, list):
+                                for blk in content:
+                                    if not isinstance(blk, dict) or blk.get("type") != "tool_result":
+                                        continue
+                                    tid = str(blk.get("tool_use_id") or "")
+                                    tname = tool_id_map.get(tid, "tool")
+                                    raw_res = blk.get("content")
+                                    if isinstance(raw_res, list):
+                                        res_str = "\n".join(
+                                            str(x.get("text") or "") for x in raw_res if isinstance(x, dict)
+                                        )
+                                    else:
+                                        res_str = str(raw_res or "")
+                                    out_txt = _summarize_tool_output(tname, res_str)
+                                    if out_txt:
+                                        c_events.append(
+                                            TrajectoryEvent(
+                                                session_id=sess_id,
+                                                step_index=seq,
+                                                timestamp_iso=ts_iso,
+                                                sort_ts=sort_ts,
+                                                tool="Claude Code",
+                                                project=last_cwd,
+                                                role="tool_result",
+                                                tool_name=tname,
+                                                content=out_txt,
+                                                source_path=str(jf),
+                                            )
+                                        )
+                                        seq += 1
+
+                        elif etype == "assistant" and isinstance(content, list):
+                            text_parts: list[str] = []
+                            tool_blocks: list[dict[str, object]] = []
+                            for blk in content:
+                                if not isinstance(blk, dict):
+                                    continue
+                                btype = blk.get("type")
+                                if btype == "text":
+                                    bt = str(blk.get("text") or "").strip()
+                                    if bt:
+                                        text_parts.append(bt)
+                                elif btype == "tool_use":
+                                    tool_blocks.append(blk)
+
+                            if text_parts:
+                                c_events.append(
+                                    TrajectoryEvent(
+                                        session_id=sess_id,
+                                        step_index=seq,
+                                        timestamp_iso=ts_iso,
+                                        sort_ts=sort_ts,
+                                        tool="Claude Code",
+                                        project=last_cwd,
+                                        role="assistant",
+                                        tool_name="",
+                                        content=_nfc("\n\n".join(text_parts)),
+                                        source_path=str(jf),
+                                    )
+                                )
+                                seq += 1
+
+                            for tb in tool_blocks:
+                                tname = str(tb.get("name") or "tool")
+                                tid = str(tb.get("id") or "")
+                                if tid:
+                                    tool_id_map[tid] = tname
+                                c_events.append(
+                                    TrajectoryEvent(
+                                        session_id=sess_id,
+                                        step_index=seq,
+                                        timestamp_iso=ts_iso,
+                                        sort_ts=sort_ts,
+                                        tool="Claude Code",
+                                        project=last_cwd,
+                                        role="tool_call",
+                                        tool_name=tname,
+                                        content=_summarize_tool_call_args(tname, tb.get("input")),
+                                        source_path=str(jf),
+                                    )
+                                )
+                                seq += 1
+
+            if not c_events:
+                continue
+            norm_proj = _normalize_project_label(last_cwd)
+            if norm_proj.startswith(("/private/tmp/", "/tmp/")):
+                continue
+            for ev in c_events:
+                ev.project = norm_proj
+            sessions[sess_id] = c_events
+
+    # 3) 직전 아카이브(Append-only) 병합: 원본이 삭제되거나 단축돼도 과거 세션 실행 궤적 보존
+    if existing_sessions:
+        for sid, old_evs in existing_sessions.items():
+            if not old_evs:
+                continue
+            if sid not in sessions:
+                sessions[sid] = old_evs
+            elif len(old_evs) > len(sessions[sid]):
+                merged: dict[tuple[int, str, str, str], TrajectoryEvent] = {}
+                for ev in old_evs:
+                    merged[(ev.step_index, ev.role, ev.tool_name, ev.timestamp_iso)] = ev
+                for ev in sessions[sid]:
+                    merged[(ev.step_index, ev.role, ev.tool_name, ev.timestamp_iso)] = ev
+                sessions[sid] = sorted(merged.values(), key=lambda e: (e.sort_ts, e.step_index))
+
+    return sessions
+
+
+def write_session_trajectory_archives(
+    target_dir: Path,
+    sessions: dict[str, list[TrajectoryEvent]],
+    known_repos: set[str],
+    max_md_bytes: int = SHOWCASE_MAX_MD_BYTES,
+) -> tuple[Path, dict[str, list[dict[str, object]]]]:
+    """
+    역할:
+        추출·정화된 세션별 L4 실행 궤적(`TrajectoryEvent`)을 `~/central-docs/trajectories/` 아래에
+        - `trajectories/data/<session_id>.jsonl` (기계 검색·Append-only 승계용 정형 JSONL)
+        - `trajectories/sessions/<tool_slug>/<YYYY-MM-DD>_<sid8>[-partN].md` (380 KB 이하 분할 마크다운)
+        - `trajectories/README.md` (전체 세션 마스터 색인, GitHub 상대 경로 링크 전용)
+        형태로 기록하고, 저장소 버킷별 세션 메타데이터 맵(`sessions_by_repo`)을 반환합니다.
+    """
+    traj_dir = target_dir / "trajectories"
+    data_dir = traj_dir / "data"
+    sessions_root = traj_dir / "sessions"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    sessions_root.mkdir(parents=True, exist_ok=True)
+
+    header_reserve = 2400
+    max_body_bytes = max(4096, max_md_bytes - header_reserve)
+    now_str = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
+    session_metas: list[dict[str, object]] = []
+    sessions_by_repo: dict[str, list[dict[str, object]]] = {}
+
+    for sid, evs in sorted(
+        sessions.items(),
+        key=lambda kv: (kv[1][-1].sort_ts if kv[1] else 0.0, kv[0]),
+        reverse=True,
+    ):
+        if not evs:
+            continue
+        safe_sid = re.sub(r"[^A-Za-z0-9_.-]+", "_", sid).strip("._")[:64] or "session"
+        tool_name = evs[0].tool
+        tool_slug = "claude" if tool_name == "Claude Code" else "antigravity"
+        proj = evs[0].project
+        bucket = _resolve_repo_bucket(proj, evs[0].source_path, known_repos)
+        first_ts = evs[0].timestamp_iso
+        last_ts = evs[-1].timestamp_iso
+        date_prefix = first_ts[:10] if len(first_ts) >= 10 and first_ts[4] == "-" else "unknown"
+        short_sid = safe_sid[:8]
+
+        # 1) 세션별 정형 JSONL 기록
+        jsonl_name = f"{safe_sid}.jsonl"
+        jsonl_path = data_dir / jsonl_name
+        with jsonl_path.open("w", encoding="utf-8") as jf:
+            for ev in evs:
+                jf.write(json.dumps(asdict(ev), ensure_ascii=False) + "\n")
+        jsonl_size = jsonl_path.stat().st_size
+
+        # 2) 대화 턴·에이전트 응답·접이식 도구 실행 블록 조립
+        blocks: list[tuple[str, int, str]] = []  # (block_md, bytes, ts)
+        turn_no = 0
+        idx = 0
+        n_evs = len(evs)
+        while idx < n_evs:
+            ev = evs[idx]
+            if ev.role == "user":
+                turn_no += 1
+                b_lines = [
+                    f"## 👤 Turn {turn_no} · `{ev.timestamp_iso}` — 사용자 입력",
+                    "",
+                    *_wrap_markdown_code_block(ev.content, "text"),
+                    "",
+                ]
+                b_str = "\n".join(b_lines)
+                blocks.append((b_str, len(b_str.encode("utf-8")), ev.timestamp_iso))
+                idx += 1
+            elif ev.role == "assistant":
+                b_lines = [
+                    f"### 🤖 에이전트 응답 · 생성 프롬프트 (`{ev.timestamp_iso}`)",
+                    "",
+                    ev.content,
+                    "",
+                ]
+                b_str = "\n".join(b_lines)
+                blocks.append((b_str, len(b_str.encode("utf-8")), ev.timestamp_iso))
+                idx += 1
+            else:
+                # 연속된 tool_call / tool_result를 하나의 접이식 실행 블록으로 묶음
+                exec_group: list[TrajectoryEvent] = []
+                while idx < n_evs and evs[idx].role in {"tool_call", "tool_result"}:
+                    exec_group.append(evs[idx])
+                    idx += 1
+                tool_counts: dict[str, int] = {}
+                for ge in exec_group:
+                    if ge.role == "tool_call":
+                        tool_counts[ge.tool_name] = tool_counts.get(ge.tool_name, 0) + 1
+                if tool_counts:
+                    summary_tags = ", ".join(
+                        f"`{k}`×{v}" for k, v in sorted(tool_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:5]
+                    )
+                else:
+                    summary_tags = f"결과 {len(exec_group)}건"
+                b_lines = [
+                    f"<details><summary>⚙️ 실행 기록 ({len(exec_group)}건: {summary_tags})</summary>",
+                    "",
+                ]
+                for ge in exec_group:
+                    icon = "▶" if ge.role == "tool_call" else "↳"
+                    role_lbl = "CALL" if ge.role == "tool_call" else "RESULT"
+                    b_lines.extend([
+                        f"#### {icon} `{role_lbl}` · `{ge.tool_name}` (`{ge.timestamp_iso}` · step `{ge.step_index}`)",
+                        "",
+                        *_wrap_markdown_code_block(ge.content, "text"),
+                        "",
+                    ])
+                b_lines.extend(["</details>", ""])
+                b_str = "\n".join(b_lines)
+                blocks.append((b_str, len(b_str.encode("utf-8")), exec_group[0].timestamp_iso))
+
+        # 3) max_md_bytes 기준 파트 자동 분할 기록
+        chunks: list[list[tuple[str, int, str]]] = []
+        cur_chunk: list[tuple[str, int, str]] = []
+        cur_bytes = 0
+        for blk in blocks:
+            if cur_chunk and cur_bytes + blk[1] > max_body_bytes:
+                chunks.append(cur_chunk)
+                cur_chunk = [blk]
+                cur_bytes = blk[1]
+            else:
+                cur_chunk.append(blk)
+                cur_bytes += blk[1]
+        if cur_chunk:
+            chunks.append(cur_chunk)
+
+        tool_out_dir = sessions_root / tool_slug
+        tool_out_dir.mkdir(parents=True, exist_ok=True)
+        total_parts = len(chunks)
+        base_stem = f"{date_prefix}_{short_sid}"
+        filenames = [
+            f"{base_stem}.md" if total_parts == 1 else f"{base_stem}-part{p_idx}.md"
+            for p_idx in range(1, total_parts + 1)
+        ]
+
+        user_cnt = sum(1 for e in evs if e.role == "user")
+        asst_cnt = sum(1 for e in evs if e.role == "assistant")
+        call_cnt = sum(1 for e in evs if e.role == "tool_call")
+        res_cnt = sum(1 for e in evs if e.role == "tool_result")
+        md_total_bytes = 0
+
+        for p_idx, chunk in enumerate(chunks, start=1):
+            fname = filenames[p_idx - 1]
+            out_path = tool_out_dir / fname
+            nav_parts = ["[← 전체 실행 궤적 목차](../../README.md)"]
+            if total_parts > 1:
+                if p_idx > 1:
+                    nav_parts.append(f"[← 이전 파트](./{filenames[p_idx - 2]})")
+                nav_parts.append(f"**Part {p_idx}/{total_parts}**")
+                if p_idx < total_parts:
+                    nav_parts.append(f"[다음 파트 →](./{filenames[p_idx]})")
+            nav_bar = " · ".join(nav_parts)
+            part_suffix = f" (Part {p_idx}/{total_parts})" if total_parts > 1 else ""
+            lines: list[str] = [
+                f"# 🔎 {tool_name} 세션 실행 궤적 — `{short_sid}`{part_suffix}",
+                "",
+                nav_bar,
+                "",
+                f"- **세션 ID**: `{sid}` | **도구**: `{tool_name}` | **저장소 버킷**: `{bucket}` (`{proj}`)",
+                f"- **기간**: `{first_ts}` ~ `{last_ts}`",
+                f"- **구성**: 사용자 입력 **{user_cnt:,}건** · 에이전트 응답/생성 프롬프트 **{asst_cnt:,}건** · 도구 호출 **{call_cnt:,}회** · 실행 결과 **{res_cnt:,}건**",
+                f"- **정형 Raw JSONL**: [`data/{jsonl_name}`](../../data/{jsonl_name}) ({format_size(jsonl_size)})",
+                "",
+                "---",
+                "",
+            ]
+            for b_str, _, _ in chunk:
+                lines.append(b_str)
+            lines.extend(["---", "", nav_bar, ""])
+            out_path.write_text("\n".join(lines), encoding="utf-8")
+            md_total_bytes += out_path.stat().st_size
+
+        meta: dict[str, object] = {
+            "session_id": sid,
+            "short_id": short_sid,
+            "tool": tool_name,
+            "tool_slug": tool_slug,
+            "project": proj,
+            "bucket": bucket,
+            "first_ts": first_ts,
+            "last_ts": last_ts,
+            "user_cnt": user_cnt,
+            "assistant_cnt": asst_cnt,
+            "tool_call_cnt": call_cnt,
+            "tool_result_cnt": res_cnt,
+            "total_events": len(evs),
+            "parts": total_parts,
+            "first_md_rel": f"./sessions/{tool_slug}/{filenames[0]}",
+            "jsonl_rel": f"./data/{jsonl_name}",
+            "jsonl_size": jsonl_size,
+            "md_size": md_total_bytes,
+        }
+        session_metas.append(meta)
+        sessions_by_repo.setdefault(bucket, []).append(meta)
+
+    total_events = sum(int(m["total_events"]) for m in session_metas)
+    total_asst = sum(int(m["assistant_cnt"]) for m in session_metas)
+    total_calls = sum(int(m["tool_call_cnt"]) for m in session_metas)
+    agy_cnt = sum(1 for m in session_metas if m["tool_slug"] == "antigravity")
+    claude_cnt = sum(1 for m in session_metas if m["tool_slug"] == "claude")
+
+    readme_lines: list[str] = [
+        "# 🔎 L4 AI 세션 실행 궤적 아카이브 (`trajectories/`)",
+        "",
+        "Antigravity 및 Claude Code 주 세션의 **사용자 입력 · 에이전트가 출력한 프롬프트/응답 전문 · 도구 호출 및 실행 결과**를",
+        "시간순으로 영구 보존(Append-only)하고 공개 안전 정화(Redaction)하여 제공하는 `L4 · Execution Trace` 아카이브입니다.",
+        "",
+        f"- **최종 갱신**: `{now_str}`",
+        f"- **총 보존 세션 수**: **{len(session_metas):,}개** (Antigravity: `{agy_cnt}개` / Claude Code: `{claude_cnt}개`)",
+        f"- **총 기록 스텝**: **{total_events:,}건** (에이전트 응답·생성 프롬프트 `{total_asst:,}건` / 도구 호출 `{total_calls:,}회`)",
+        "- **상위 아카이브**: [`central-docs` 루트](../README.md) · [`PROMPT_HIERARCHY.md`](../PROMPT_HIERARCHY.md) · [`prompts/README.md`](../prompts/README.md)",
+        "",
+        "---",
+        "",
+        "## 📋 전체 세션 목록 (최신 활동순)",
+        "",
+        "| 최근 시각 | 도구 | 저장소 버킷 | 세션 ID | 사용자 | 응답·프롬프트 | 도구 호출 | 대본 (400KB 분할) | JSONL |",
+        "| :--- | :--- | :--- | :--- | ---: | ---: | ---: | :--- | :--- |",
+    ]
+    if not session_metas:
+        readme_lines.append("| `-` | `-` | `-` | _수집된 세션 궤적 없음_ | 0 | 0 | 0 | `-` | `-` |")
+    else:
+        for m in session_metas:
+            part_lbl = f"Part 1/{m['parts']}" if int(m["parts"]) > 1 else "단일"
+            readme_lines.append(
+                f"| `{str(m['last_ts'])[:16]}` | `{m['tool']}` | `{_escape_md_table(str(m['bucket']))}` | "
+                f"`{m['short_id']}` | {int(m['user_cnt']):,} | **{int(m['assistant_cnt']):,}** | "
+                f"{int(m['tool_call_cnt']):,} | [열기 ({part_lbl})]({m['first_md_rel']}) | "
+                f"[JSONL]({m['jsonl_rel']}) ({format_size(int(m['jsonl_size']))}) |"
+            )
+
+    readme_lines.extend([
+        "",
+        "---",
+        "",
+        "## 🛡️ 보존 · 경량화 · 공개 정화 원칙",
+        "",
+        "- **응답·생성 프롬프트 전문 무손실**: 사용자 입력(`user`)과 에이전트 출력(`assistant`, 생성 프롬프트·판정·리포트 포함)은 절단 없이 전문 보존합니다.",
+        "- **도구 실행 경량화 + 무결성 지문**: 실행 명령(`run_command`/`Bash`)과 검증 결과는 앞뒤 핵심 구간 + 원본 SHA-256 지문으로 보존하고, 단순 대용량 파일 읽기(`read_file` 등)는 크기·줄 수·해시 1줄 요약으로 압축해 Git 비대화를 방지합니다.",
+        "- **Append-only + 공개 정화**: 원본 로그가 삭제돼도 직전 `trajectories/data/*.jsonl`을 승계하며, 모든 본문은 시크릿·PII·로컬 계정명 정화 필터를 거칩니다.",
+        "- **통합 검색**: `central-docs -f \"<검색어>\"` 실행 시 파일명·사용자 프롬프트뿐 아니라 에이전트 응답·생성 프롬프트·실행 명령까지 동시에 검색됩니다.",
+        "",
+    ])
+
+    readme_path = traj_dir / "README.md"
+    readme_path.write_text("\n".join(readme_lines), encoding="utf-8")
+    return readme_path, sessions_by_repo
+
+
 def _resolve_repo_bucket(project: str, display_rel_path: str, known_repos: set[str]) -> str:
     """
     역할:
@@ -3063,17 +3882,19 @@ def write_by_repo_structure_and_decisions_index(  # ---- 16
     items: list[CollectedItem],
     prompt_records: list[PromptRecord],
     commits_by_repo: dict[str, list[dict[str, str]]] | None = None,
+    repo_trajectories: dict[str, list[dict[str, object]]] | None = None,
 ) -> tuple[Path, Path]:
     """
     역할:
-        수집된 모든 문서·결정사항·프롬프트·Git 커밋 이력을 L0~L4 프롬프트·컨텍스트 계층에 따라
+        수집된 모든 문서·결정사항·프롬프트·Git 커밋 이력·세션 실행 궤적을 L0~L4 프롬프트·컨텍스트 계층에 따라
         저장소별 디렉터리(`by-repo/<저장소>/00-L0-system-policy .. 04-L4-execution-trace`)로
-        분류 배치하고, `REPO_SUMMARY.md`·`PROMPTS.md`·`GIT_LOG.md`·`DECISIONS_INDEX.md`를 생성합니다.
+        분류 배치하고, `REPO_SUMMARY.md`·`PROMPTS.md`·`GIT_LOG.md`·`SESSIONS.md`·`DECISIONS_INDEX.md`를 생성합니다.
     """
     by_repo_dir = target_dir / "by-repo"
     by_repo_dir.mkdir(parents=True, exist_ok=True)
     now_str = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
     commits_map = commits_by_repo or {}
+    traj_map = repo_trajectories or {}
 
     known_repos = {
         it.project
@@ -3119,7 +3940,7 @@ def write_by_repo_structure_and_decisions_index(  # ---- 16
         repo_prompts.setdefault(bucket, []).append(rec)
 
     all_buckets = sorted(
-        set(repo_items.keys()) | set(repo_prompts.keys()) | set(commits_map.keys()),
+        set(repo_items.keys()) | set(repo_prompts.keys()) | set(commits_map.keys()) | set(traj_map.keys()),
         key=lambda b: ("" if b == "_global" else b),
     )
 
@@ -3129,6 +3950,7 @@ def write_by_repo_structure_and_decisions_index(  # ---- 16
         b_entries = repo_items.get(bucket, [])
         b_prompts = repo_prompts.get(bucket, [])
         b_commits = commits_map.get(bucket, [])
+        b_sessions = traj_map.get(bucket, [])
 
         # L3: 저장소별 PROMPTS.md 작성
         prompts_md_path: Path | None = None
@@ -3179,6 +4001,36 @@ def write_by_repo_structure_and_decisions_index(  # ---- 16
                 )
             git_log_path.write_text("\n".join(glines) + "\n", encoding="utf-8")
 
+        # L4: 저장소별 SESSIONS.md 작성 (세션 응답·생성 프롬프트·도구 실행 궤적 링크)
+        sessions_md_path: Path | None = None
+        if b_sessions:
+            s_dir = b_dir / HIERARCHY_LAYER_META["L4-execution-trace"][0]
+            s_dir.mkdir(parents=True, exist_ok=True)
+            sessions_md_path = s_dir / "SESSIONS.md"
+            depth_to_root = len(s_dir.relative_to(target_dir).parts)
+            rel_prefix = "../" * depth_to_root
+            sess_lines = [
+                f"# 🔎 `{bucket}` AI 세션 실행 궤적 (`L4 · Execution Trace`)",
+                "",
+                f"- **추출 일시**: `{now_str}`",
+                f"- **총 세션 수**: **{len(b_sessions):,}개** (Append-only 영구 보존)",
+                f"- **전체 세션 목차**: [`trajectories/README.md`]({rel_prefix}trajectories/README.md)",
+                "",
+                "| 최근 시각 | 도구 | 세션 ID | 사용자 | 응답·프롬프트 | 도구 호출 | 대본 | JSONL |",
+                "| :--- | :--- | :--- | ---: | ---: | ---: | :--- | :--- |",
+            ]
+            for sm in b_sessions:
+                first_md = str(sm["first_md_rel"]).lstrip("./")
+                jsonl_rel = str(sm["jsonl_rel"]).lstrip("./")
+                part_lbl = f"Part 1/{sm['parts']}" if int(sm["parts"]) > 1 else "단일"
+                sess_lines.append(
+                    f"| `{str(sm['last_ts'])[:16]}` | `{sm['tool']}` | `{sm['short_id']}` | "
+                    f"{int(sm['user_cnt']):,} | **{int(sm['assistant_cnt']):,}** | {int(sm['tool_call_cnt']):,} | "
+                    f"[열기 ({part_lbl})]({rel_prefix}trajectories/{first_md}) | "
+                    f"[JSONL]({rel_prefix}trajectories/{jsonl_rel}) ({format_size(int(sm['jsonl_size']))}) |"
+                )
+            sessions_md_path.write_text("\n".join(sess_lines) + "\n", encoding="utf-8")
+
         # 저장소별 REPO_SUMMARY.md 작성 (L0~L4 계층별 분포 + 핵심 결정 목록)
         layer_counts = {lk: sum(1 for _, lyr, _ in b_entries if lyr == lk) for lk in HIERARCHY_LAYER_META}
         dec_entries = [e for e in b_entries if e[0].subcategory in DECISION_DIGEST_SUBCATS]
@@ -3186,7 +4038,7 @@ def write_by_repo_structure_and_decisions_index(  # ---- 16
             f"# 📂 `{bucket}` 프롬프트 · 컨텍스트 계층 요약 (`L0`~`L4`)",
             "",
             f"- **갱신 일시**: `{now_str}`",
-            f"- **핵심 결정·메모리·규칙·플랜·마찰**: **{len(dec_entries)}개** | **프롬프트(L3)**: **{len(b_prompts):,}건** | **Git 커밋(L4)**: **{len(b_commits):,}건**",
+            f"- **핵심 결정·메모리·규칙·플랜·마찰**: **{len(dec_entries)}개** | **프롬프트(L3)**: **{len(b_prompts):,}건** | **Git 커밋(L4)**: **{len(b_commits):,}건** | **세션 궤적(L4)**: **{len(b_sessions):,}개**",
             "",
             "## 🏛️ 계층별 자산 분포",
             "",
@@ -3197,8 +4049,13 @@ def write_by_repo_structure_and_decisions_index(  # ---- 16
             extra = ""
             if lk == "L3-intent-prompts" and prompts_md_path is not None:
                 extra = f"[`PROMPTS.md`](./{ldir}/PROMPTS.md) ({len(b_prompts):,}건)"
-            elif lk == "L4-execution-trace" and git_log_path is not None:
-                extra = f"[`GIT_LOG.md`](./{ldir}/GIT_LOG.md) ({len(b_commits):,}커밋)"
+            elif lk == "L4-execution-trace":
+                l4_links: list[str] = []
+                if git_log_path is not None:
+                    l4_links.append(f"[`GIT_LOG.md`](./{ldir}/GIT_LOG.md) ({len(b_commits):,}커밋)")
+                if sessions_md_path is not None:
+                    l4_links.append(f"[`SESSIONS.md`](./{ldir}/SESSIONS.md) ({len(b_sessions):,}세션)")
+                extra = " · ".join(l4_links)
             slines.append(f"| {ltitle} | `{ldir}/` | {layer_counts[lk]} | {extra} |")
 
         slines.extend(["", "## 🧭 핵심 결정 · 메모리 · 규칙 · 플랜 · 마찰", ""])
@@ -3255,6 +4112,8 @@ def write_by_repo_structure_and_decisions_index(  # ---- 16
             links += f" · [프롬프트]({_to_file_uri(by_repo_dir / bucket / l3_folder / 'PROMPTS.md')})"
         if cmt_c > 0:
             links += f" · [커밋]({_to_file_uri(by_repo_dir / bucket / l4_folder / 'GIT_LOG.md')})"
+        if traj_map.get(bucket):
+            links += f" · [세션({len(traj_map[bucket])})]({_to_file_uri(by_repo_dir / bucket / l4_folder / 'SESSIONS.md')})"
         dlines.append(f"| **`{_escape_md_table(bucket)}`** | {adr_c} | {mem_c} | {dft_c} | {prm_c:,} | {cmt_c:,} | {links} |")
 
     dlines.extend(["", "---", "", "## 🗂️ 2. 저장소별 결정사항 상세 목록", ""])
@@ -3749,6 +4608,7 @@ def generate_coverage_audit_markdown(  # ---- 20
     prev_stats: dict[str, int],
     include_global: bool = True,
     redaction_stats: dict[str, int] | None = None,
+    trajectory_stats: tuple[int, int] = (0, 0),
 ) -> tuple[Path, list[str]]:
     """
     역할:
@@ -3855,6 +4715,7 @@ def generate_coverage_audit_markdown(  # ---- 20
         f"| 핵심 결정·메모리·규칙·플랜 | {prev_decisions:,} | {cur_decisions:,} | {cur_decisions - prev_decisions:+,} | {'✅' if prev_decisions == 0 or cur_decisions >= int(prev_decisions * 0.9) else '⚠️'} |",
         f"| 영구 보존 프롬프트 (Append-only) | {prev_prompts:,} | {prompt_count:,} | {prompt_count - prev_prompts:+,} | {'✅' if not include_global or prev_prompts == 0 or prompt_count >= prev_prompts else '⚠️'} |",
         f"| 이전 아카이브에서 영구 승계된 프롬프트 | - | {preserved_prompt_count:,} | - | ✅ |",
+        f"| 영구 보존 L4 세션 실행 궤적 (Append-only) | - | {trajectory_stats[0]:,}개 세션 ({trajectory_stats[1]:,} 스텝) | - | ✅ |",
         f"| 저장소 Git 커밋 이력 (수동+AI) | - | {cur_commits:,} ({len(commits_by_repo)}개 저장소) | - | ✅ |",
         "",
         "## 2. 워크스페이스 문서 커버리지 감사",
@@ -4143,6 +5004,7 @@ def generate_index_markdown(
     items: list[CollectedItem],
     prompt_count: int = 0,
     include_global: bool = True,
+    trajectory_stats: tuple[int, int] = (0, 0),
 ) -> Path:
     """
     역할:
@@ -4188,8 +5050,9 @@ def generate_index_markdown(
 
     if include_global:
         lines.extend([
-            "## ⚡ 프롬프트 통합 아카이브 바로가기",
+            "## ⚡ 프롬프트 · L4 세션 실행 궤적 통합 아카이브 바로가기",
             "",
+            f"- 🔎 **[L4 AI 세션 실행 궤적 아카이브 (`trajectories/README.md`)]({_to_file_uri(target_dir / 'trajectories' / 'README.md')})** — **{trajectory_stats[0]:,}개** 주 세션 (`{trajectory_stats[1]:,}` 스텝: 사용자 입력 + 에이전트 응답·생성 프롬프트 전문 + 도구 실행 기록)",
             f"- 💬 **[Claude · Antigravity 공개 프롬프트 쇼케이스 (`prompts/README.md`)]({_to_file_uri(target_dir / 'prompts' / 'README.md')})** — 400 KB 이하 월·파트별 분할 마크다운 + 정화 Raw JSONL",
             f"- 🕒 **[전체 AI 프롬프트 시계열 통합본 열기]({_to_file_uri(target_dir / 'prompt__EXTRACTED__ALL_PROMPTS_TIMELINE.md')})**",
             f"- 🤖 **[Claude Code 프로젝트별 프롬프트 모음 열기]({_to_file_uri(target_dir / 'prompt__EXTRACTED__CLAUDE_PROMPTS_BY_PROJECT.md')})**",
@@ -4297,6 +5160,7 @@ def generate_index_markdown(
     ]
     if include_global:
         readme_lines.extend([
+            f"| **L4 세션 실행 궤적** | [`trajectories/README.md`](./trajectories/README.md) · [`trajectories/data/`](./trajectories/data/) | **Antigravity · Claude Code 주 세션 {trajectory_stats[0]:,}개** ({trajectory_stats[1]:,} 스텝) — 사용자 입력 · 에이전트 응답/생성 프롬프트 전문 · 도구 실행 기록 (400 KB 분할 MD + JSONL) |",
             "| **프롬프트 공개 쇼케이스** | [`prompts/README.md`](./prompts/README.md) · [`prompts/data/claude-and-antigravity.jsonl`](./prompts/data/claude-and-antigravity.jsonl) | **Claude Code · Antigravity 전체 프롬프트** — GitHub 웹 즉시 렌더링용 400 KB 이하 월별 분할 마크다운 + 정화 Raw JSONL |",
             "| **프롬프트 시계열 원장** | [`prompt__EXTRACTED__ALL_PROMPTS_TIMELINE.md`](./prompt__EXTRACTED__ALL_PROMPTS_TIMELINE.md) | 도구·프로젝트 횡단 전체 사용자 프롬프트 단일 통합본 |",
             "| **정규화 데이터셋** | [`prompt__EXTRACTED__ALL_PROMPTS_DATASET.jsonl`](./prompt__EXTRACTED__ALL_PROMPTS_DATASET.jsonl) | 정화 완료된 전체 프롬프트 정규화 JSONL 데이터셋 |",
@@ -4369,7 +5233,7 @@ def _clean_previous_managed_files(target_dir: Path, manifest_path: Path, clean_a
     반환값:
         None
     """
-    for managed_dir in ("by-repo", "prompt-hierarchy", "prompts"):
+    for managed_dir in ("by-repo", "prompt-hierarchy", "prompts", "trajectories"):
         mdir = target_dir / managed_dir
         if mdir.is_dir():
             shutil.rmtree(mdir)
@@ -4454,6 +5318,11 @@ def collect_all(  # ---- 12
         load_existing_prompt_records(target_dir / "prompt__EXTRACTED__ALL_PROMPTS_DATASET.jsonl")
         if (include_global and not clean_all)
         else []
+    )
+    existing_trajectories: dict[str, list[TrajectoryEvent]] = (
+        load_existing_trajectory_events(target_dir / "trajectories" / "data")
+        if (include_global and not clean_all)
+        else {}
     )
     _clean_previous_managed_files(target_dir, manifest_path, clean_all=clean_all)
 
@@ -4562,9 +5431,39 @@ def collect_all(  # ---- 12
                 cm["trailers"] = sanitize_public_text(cm["trailers"], custom_rules=custom_rules, stats=redaction_stats)
                 cm["repo_path"] = _mask_home_username(cm["repo_path"])
 
+    # L4 세션 실행 궤적 전수 추출 (Append-only + 공개 정화) 및 trajectories/ 생성
+    trajectory_sessions: dict[str, list[TrajectoryEvent]] = {}
+    repo_trajectories: dict[str, list[dict[str, object]]] = {}
+    trajectory_stats: tuple[int, int] = (0, 0)
+    if include_global:
+        trajectory_sessions = extract_all_trajectory_events(existing_sessions=existing_trajectories)
+        if sanitize:
+            for ev_list in trajectory_sessions.values():
+                for ev in ev_list:
+                    ev.content = sanitize_public_text(ev.content, custom_rules=custom_rules, stats=redaction_stats)
+                    ev.project = _mask_home_username(ev.project)
+                    ev.source_path = _mask_home_username(ev.source_path)
+        known_repos_for_traj = {
+            it.project
+            for it in collected_items
+            if it.origin_scope == "workspace" and it.project and not it.project.startswith("global-")
+        } | set(commits_by_repo.keys())
+        _, repo_trajectories = write_session_trajectory_archives(
+            target_dir, trajectory_sessions, known_repos=known_repos_for_traj
+        )
+        trajectory_stats = (
+            len(trajectory_sessions),
+            sum(len(v) for v in trajectory_sessions.values()),
+        )
+
     # 저장소별 L0~L4 디렉터리(by-repo/), 완전성 감사, 레퍼런스, 통합 L0~L4 디렉터리(prompt-hierarchy/) 생성
     write_by_repo_structure_and_decisions_index(
-        target_dir, workspace_root, collected_items, prompt_records, commits_by_repo=commits_by_repo
+        target_dir,
+        workspace_root,
+        collected_items,
+        prompt_records,
+        commits_by_repo=commits_by_repo,
+        repo_trajectories=repo_trajectories,
     )
     _, audit_warnings = generate_coverage_audit_markdown(
         target_dir=target_dir,
@@ -4576,6 +5475,7 @@ def collect_all(  # ---- 12
         prev_stats=prev_stats,
         include_global=include_global,
         redaction_stats=redaction_stats if sanitize else None,
+        trajectory_stats=trajectory_stats,
     )
     write_references_directory(target_dir, workspace_root=workspace_root)
     write_prompt_hierarchy_directory(target_dir, collected_items, prompt_records, commits_by_repo)
@@ -4588,6 +5488,7 @@ def collect_all(  # ---- 12
         collected_items,
         prompt_count=len(prompt_records),
         include_global=include_global,
+        trajectory_stats=trajectory_stats,
     )
     decision_digest_count = sum(1 for i in collected_items if i.subcategory in DECISION_DIGEST_SUBCATS)
     total_commits = sum(len(v) for v in commits_by_repo.values())
@@ -4601,6 +5502,8 @@ def collect_all(  # ---- 12
         "decision_digest_count": decision_digest_count,
         "extracted_prompt_count": len(prompt_records),
         "preserved_prompt_count": preserved_prompt_count,
+        "trajectory_session_count": trajectory_stats[0],
+        "trajectory_event_count": trajectory_stats[1],
         "git_commit_count": total_commits,
         "redaction_stats": redaction_stats if sanitize else {},
         "counts_by_category": {
@@ -4668,26 +5571,52 @@ def run_keyword_search(target_dir: Path, keyword_raw: str) -> None:
         print(f"    ↳ 원본 경로: {m['source_path']}")
 
     dataset_file = target_dir / "prompt__EXTRACTED__ALL_PROMPTS_DATASET.jsonl"
-    if not dataset_file.is_file():
-        return
+    if dataset_file.is_file():
+        prompt_matches = []
+        with dataset_file.open("r", encoding="utf-8") as f:
+            for line in f:
+                with contextlib.suppress(json.JSONDecodeError, ValueError, TypeError, AttributeError):
+                    rec = json.loads(line)
+                    if keyword in _nfc(rec.get("prompt_text", "")).lower() or keyword in _nfc(rec.get("project", "")).lower():
+                        prompt_matches.append(rec)
 
-    prompt_matches = []
-    with dataset_file.open("r", encoding="utf-8") as f:
-        for line in f:
-            with contextlib.suppress(json.JSONDecodeError, ValueError, TypeError, AttributeError):
-                rec = json.loads(line)
-                if keyword in _nfc(rec.get("prompt_text", "")).lower() or keyword in _nfc(rec.get("project", "")).lower():
-                    prompt_matches.append(rec)
+        print(f"\n💬 [프롬프트 본문 검색] '{keyword_raw}' 결과: {len(prompt_matches)}건")
+        for pm in prompt_matches[:20]:
+            preview = pm["prompt_text"].replace("\n", " ")[:120]
+            suffix = "..." if len(pm["prompt_text"]) > 120 else ""
+            print(f"  • [{pm['timestamp_iso']}] ({pm['tool']} | {pm['project']})")
+            print(f"    ↳ 내용: {preview}{suffix}")
+            print(f"    ↳ 출처: {pm['source_path']} (session: {pm['session_id']})")
+        if len(prompt_matches) > 20:
+            print(f"  ... 외 {len(prompt_matches) - 20}건 (전체 내용은 prompt__EXTRACTED__ALL_PROMPTS_TIMELINE.md 참조)")
 
-    print(f"\n💬 [프롬프트 본문 검색] '{keyword_raw}' 결과: {len(prompt_matches)}건")
-    for pm in prompt_matches[:20]:
-        preview = pm["prompt_text"].replace("\n", " ")[:120]
-        suffix = "..." if len(pm["prompt_text"]) > 120 else ""
-        print(f"  • [{pm['timestamp_iso']}] ({pm['tool']} | {pm['project']})")
-        print(f"    ↳ 내용: {preview}{suffix}")
-        print(f"    ↳ 출처: {pm['source_path']} (session: {pm['session_id']})")
-    if len(prompt_matches) > 20:
-        print(f"  ... 외 {len(prompt_matches) - 20}건 (전체 내용은 prompt__EXTRACTED__ALL_PROMPTS_TIMELINE.md 참조)")
+    traj_data_dir = target_dir / "trajectories" / "data"
+    if traj_data_dir.is_dir():
+        traj_matches = []
+        for jf in sorted(traj_data_dir.glob("*.jsonl")):
+            with contextlib.suppress(OSError), jf.open("r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    with contextlib.suppress(json.JSONDecodeError, ValueError, TypeError, AttributeError):
+                        ev = json.loads(line)
+                        if ev.get("role") == "user":
+                            continue
+                        if (
+                            keyword in _nfc(str(ev.get("content", ""))).lower()
+                            or keyword in _nfc(str(ev.get("tool_name", ""))).lower()
+                        ):
+                            traj_matches.append(ev)
+
+        print(f"\n⚙️ [세션 응답·생성 프롬프트·실행 기록 검색 (L4)] '{keyword_raw}' 결과: {len(traj_matches)}건")
+        for tm in traj_matches[:20]:
+            body = str(tm.get("content", ""))
+            preview = body.replace("\n", " ")[:120]
+            suffix = "..." if len(body) > 120 else ""
+            role_tag = f"{tm.get('role')}:{tm.get('tool_name')}" if tm.get("tool_name") else str(tm.get("role"))
+            print(f"  • [{tm.get('timestamp_iso')}] ({tm.get('tool')} | {role_tag} | {tm.get('project')})")
+            print(f"    ↳ 내용: {preview}{suffix}")
+            print(f"    ↳ 세션: {tm.get('session_id')} (step: {tm.get('step_index')})")
+        if len(traj_matches) > 20:
+            print(f"  ... 외 {len(traj_matches) - 20}건 (전체 내용은 trajectories/README.md 참조)")
 
 
 def run_self_tests(verbose: bool = False) -> None:
@@ -4905,6 +5834,7 @@ def main() -> None:
         print(f"  - Codex · Cursor 모음: {target_dir / 'prompt__EXTRACTED__CODEX_CURSOR_PROMPTS.md'}")
         print(f"  - 통합 JSONL 데이터셋 : {target_dir / 'prompt__EXTRACTED__ALL_PROMPTS_DATASET.jsonl'}")
         print(f"  - 공개 쇼케이스 대문  : {target_dir / 'prompts' / 'README.md'}")
+        print(f"  - L4 세션 실행 궤적   : {target_dir / 'trajectories' / 'README.md'}")
 
     print(f"\n✨ 완료! 총 {len(items)}개의 파일이 '{target_dir}' (평탄 + by-repo/ 저장소별 폴더)에 수집되었습니다.")
     print(f"   📑 통합 목차 및 출처 인덱스 : {index_path}")

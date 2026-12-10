@@ -5,7 +5,7 @@
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-11-06'
-# updated_date: '2026-12-04'
+# updated_date: '2026-12-10'
 # ---
 # [설계 메모]
 # 기존 배너 정보: File Name = test_central_docs_collector.py.
@@ -13,7 +13,9 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import plistlib
@@ -1307,6 +1309,192 @@ class TestFullCoverageEdgeCasesAndCLI(unittest.TestCase):
         self.assertEqual(len((data_dir / "claude.jsonl").read_text(encoding="utf-8").splitlines()), 2)
         self.assertEqual(len((data_dir / "antigravity.jsonl").read_text(encoding="utf-8").splitlines()), 1)
         self.assertEqual(len((data_dir / "all-tools.jsonl").read_text(encoding="utf-8").splitlines()), 4)
+
+    def test_l4_session_trajectories_extraction_redaction_append_only_and_search(self) -> None:
+        """L4 세션 실행 궤적(유저 입력·에이전트 응답/생성 프롬프트·도구 실행) 추출·정화·Append-only·분할·검색 검증"""
+        self._touch(self.ws, "dev-tools/ebpf-wire-to-code-tracer/README.md", "# eBPF Tracer\n")
+        mock_gemini = self.root / ".gemini_traj"
+        mock_claude = self.root / ".claude_traj"
+        fake_api = "AKIA" + "IOSFODNN7EXAMPLE"
+        fake_phone = "010-" + "2222-3333"
+
+        # 1) Antigravity 주 세션 (유저 + 에이전트 생성 프롬프트 + run_command/read_file/write_file + background task)
+        self._touch(
+            mock_gemini,
+            "antigravity-cli/history.jsonl",
+            json.dumps({
+                "conversationId": "acb4a18e-1111-2222-3333-444444444444",
+                "workspace": str(Path.home() / "githubs/dev-tools/ebpf-wire-to-code-tracer"),
+                "timestamp": "2026-12-10T05:00:00Z",
+                "display": "검증해봐",
+            }, ensure_ascii=False) + "\n",
+        )
+        agy_tf = self._touch(
+            mock_gemini,
+            "antigravity-cli/brain/acb4a18e-1111-2222-3333-444444444444/.system_generated/logs/transcript_full.jsonl",
+            "\n".join([
+                json.dumps({
+                    "step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+                    "created_at": "2026-12-10T05:00:00Z",
+                    "content": "<USER_REQUEST>\n커널 훅 검증 프롬프트 만들어줘\n</USER_REQUEST>",
+                }, ensure_ascii=False),
+                json.dumps({
+                    "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-10T05:00:02Z",
+                    "content": f"구현 세션용 프롬프트 초안:\n- RingBuf 동적 축소 검증 (연락처 {fake_phone})",
+                    "tool_calls": [
+                        {"name": "run_command", "args": {"CommandLine": "make test && ./krayctl status", "toolSummary": "Run kernel tests", "BypassSandbox": True}},
+                        {"name": "read_file", "args": {"Path": "/repo/big.c", "StartLine": 1, "EndLine": 500}},
+                        {"name": "write_file", "args": {"Path": "/repo/out.py", "Content": "print(1)\n" * 100, "Overwrite": True}},
+                    ],
+                }, ensure_ascii=False),
+                json.dumps({
+                    "step_index": 2, "source": "MODEL", "type": "GENERIC",
+                    "created_at": "2026-12-10T05:00:05Z",
+                    "content": f"Command exited with code 0.\nKEY={fake_api}\n" + ("LOG_LINE\n" * 200) + "ALL_PASSED_TAIL",
+                }, ensure_ascii=False),
+                json.dumps({
+                    "step_index": 3, "source": "MODEL", "type": "GENERIC",
+                    "created_at": "2026-12-10T05:00:06Z",
+                    "content": "INT_SOURCE_CODE_LINE\n" * 500,
+                }, ensure_ascii=False),
+                json.dumps({
+                    "step_index": 4, "source": "SYSTEM", "type": "SYSTEM_MESSAGE",
+                    "created_at": "2026-12-10T05:00:10Z",
+                    "content": "Task finished with result: 24/24 PASSED",
+                }, ensure_ascii=False),
+                json.dumps({
+                    "step_index": 5, "source": "SYSTEM", "type": "USER_INPUT",
+                    "created_at": "2026-12-10T05:00:11Z",
+                    "content": "<CONTEXT_SUMMARY>internal compaction summary</CONTEXT_SUMMARY>",
+                }, ensure_ascii=False),
+            ]),
+        )
+        # 2) 서브에이전트 전용 세션 (제외되어야 함) 및 차단 세션(cbfbdc01, 제외되어야 함)
+        self._touch(
+            mock_gemini,
+            "antigravity-cli/brain/subagent-9999/.system_generated/logs/transcript_full.jsonl",
+            json.dumps({"step_index": 0, "source": "MODEL", "type": "USER_INPUT", "content": "You are Auditor 1"}),
+        )
+        self._touch(
+            mock_gemini,
+            "antigravity-cli/brain/cbfbdc01-blocked/.system_generated/logs/transcript_full.jsonl",
+            json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "<USER_REQUEST>\nblocked\n</USER_REQUEST>"}),
+        )
+
+        # 3) Claude Code 주 세션 + 서브에이전트 제외 검증
+        claude_jf = self._touch(
+            mock_claude,
+            "projects/p-ebpf/claude-sess-1.jsonl",
+            "\n".join([
+                json.dumps({
+                    "type": "user", "sessionId": "claude-sess-1",
+                    "cwd": str(Path.home() / "githubs/dev-tools/ebpf-wire-to-code-tracer"),
+                    "timestamp": "2026-12-10T06:00:00Z",
+                    "message": {"content": "BPF 링버퍼 패치해줘"},
+                }, ensure_ascii=False),
+                json.dumps({
+                    "type": "assistant", "sessionId": "claude-sess-1",
+                    "timestamp": "2026-12-10T06:00:03Z",
+                    "message": {
+                        "content": [
+                            {"type": "text", "text": "링버퍼 패치를 적용하고 테스트하겠습니다."},
+                            {"type": "tool_use", "id": "tu-1", "name": "Bash", "input": {"command": "pytest -q", "description": "Run tests"}},
+                        ]
+                    },
+                }, ensure_ascii=False),
+                json.dumps({
+                    "type": "user", "sessionId": "claude-sess-1",
+                    "timestamp": "2026-12-10T06:00:05Z",
+                    "message": {"content": [{"type": "tool_result", "tool_use_id": "tu-1", "content": "10 passed in 0.5s"}]},
+                }, ensure_ascii=False),
+            ]),
+        )
+        self._touch(
+            mock_claude,
+            "projects/p-ebpf/subagents/agent-skip.jsonl",
+            json.dumps({"type": "user", "sessionId": "agent-skip", "message": {"content": "skip subagent"}}),
+        )
+
+        with (
+            mock.patch.object(collector, "CLAUDE_HOME", mock_claude),
+            mock.patch.object(collector, "GEMINI_HOME", mock_gemini),
+            mock.patch.object(collector, "CODEX_HOME", self.root / "no-codex"),
+            mock.patch.object(collector, "CURSOR_HOME", self.root / "no-cursor"),
+        ):
+            collector.collect_all(self.ws, self.target, include_global=True, sanitize=True)
+
+        # 산출물 구조·정화·경량화 검증
+        traj_readme = self.target / "trajectories" / "README.md"
+        self.assertTrue(traj_readme.is_file())
+        readme_txt = traj_readme.read_text(encoding="utf-8")
+        self.assertNotIn("file://", readme_txt)
+        self.assertIn("acb4a18e", readme_txt)
+        self.assertIn("claude-s", readme_txt)
+        self.assertNotIn("subagent-9999", readme_txt)
+        self.assertNotIn("cbfbdc01", readme_txt)
+
+        agy_jsonl = self.target / "trajectories" / "data" / "acb4a18e-1111-2222-3333-444444444444.jsonl"
+        self.assertTrue(agy_jsonl.is_file())
+        agy_txt = agy_jsonl.read_text(encoding="utf-8")
+        self.assertIn("구현 세션용 프롬프트 초안", agy_txt)
+        self.assertIn("[REDACTED_PHONE]", agy_txt)
+        self.assertIn("[REDACTED_API_KEY]", agy_txt)
+        self.assertNotIn(fake_phone, agy_txt)
+        self.assertNotIn(fake_api, agy_txt)
+        self.assertIn("ALL_PASSED_TAIL", agy_txt)
+        self.assertIn("read_file 본문 생략", agy_txt)
+        self.assertNotIn("INT_SOURCE_CODE_LINE", agy_txt)
+        self.assertNotIn("internal compaction summary", agy_txt)
+
+        # by-repo/<bucket>/04-L4-execution-trace/SESSIONS.md 및 MANIFEST 검증
+        sess_idx = self.target / "by-repo/dev-tools/ebpf-wire-to-code-tracer/04-L4-execution-trace/SESSIONS.md"
+        self.assertTrue(sess_idx.is_file())
+        manifest = json.loads((self.target / "MANIFEST.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["trajectory_session_count"], 2)
+        self.assertGreaterEqual(manifest["trajectory_event_count"], 8)
+
+        # 키워드 검색이 에이전트 생성 프롬프트와 실행 명령을 찾는지 검증
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            collector.run_keyword_search(self.target, "구현 세션용 프롬프트")
+        self.assertIn("세션 응답·생성 프롬프트·실행 기록 검색 (L4)", buf.getvalue())
+        self.assertIn("구현 세션용 프롬프트 초안", buf.getvalue())
+
+        # Append-only 검증: 원본 트랜스크립트 삭제 후 재수집해도 기존 세션 2건 영구 보존
+        agy_tf.unlink()
+        claude_jf.unlink()
+        with (
+            mock.patch.object(collector, "CLAUDE_HOME", mock_claude),
+            mock.patch.object(collector, "GEMINI_HOME", mock_gemini),
+            mock.patch.object(collector, "CODEX_HOME", self.root / "no-codex"),
+            mock.patch.object(collector, "CURSOR_HOME", self.root / "no-cursor"),
+        ):
+            collector.collect_all(self.ws, self.target, include_global=True, sanitize=True)
+        manifest2 = json.loads((self.target / "MANIFEST.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest2["trajectory_session_count"], 2)
+
+        # 분할 검증: 작은 max_md_bytes로 part1/part2 네비게이션 링크 생성 확인
+        loaded = collector.load_existing_trajectory_events(self.target / "trajectories" / "data")
+        # 긴 응답 추가
+        loaded["acb4a18e-1111-2222-3333-444444444444"].append(
+            collector.TrajectoryEvent(
+                session_id="acb4a18e-1111-2222-3333-444444444444",
+                step_index=99, timestamp_iso="2026-12-10 14:10:00", sort_ts=1796879400.0,
+                tool="Antigravity CLI", project="~/githubs/dev-tools/ebpf-wire-to-code-tracer",
+                role="assistant", tool_name="", content="대형 리포트 본문\n" + ("R" * 5000),
+                source_path="~/.gemini/antigravity-cli/brain/acb4a18e/transcript_full.jsonl",
+            )
+        )
+        split_target = self.root / "split-target"
+        collector.write_session_trajectory_archives(
+            split_target, loaded, known_repos={"dev-tools/ebpf-wire-to-code-tracer"}, max_md_bytes=6 * 1024
+        )
+        p1 = split_target / "trajectories/sessions/antigravity/2026-12-10_acb4a18e-part1.md"
+        p2 = split_target / "trajectories/sessions/antigravity/2026-12-10_acb4a18e-part2.md"
+        self.assertTrue(p1.is_file() and p2.is_file())
+        self.assertIn("[다음 파트 →]", p1.read_text(encoding="utf-8"))
+        self.assertIn("[← 이전 파트]", p2.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

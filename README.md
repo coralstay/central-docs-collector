@@ -6,6 +6,7 @@
 
 ## 주요 산출물 (`~/central-docs/`)
 
+- **`trajectories/`** — **L4 AI 세션 실행 궤적 아카이브** (`README.md`, 400 KB 이하 파트 분할 대화·생성 프롬프트·접이식 도구 실행 기록 `sessions/{antigravity,claude}/*.md`, Append-only 승계 및 `central-docs -f` 검색용 정화 Raw 데이터셋 `data/<session_id>.jsonl`)
 - **`prompts/`** — GitHub 웹 즉시 열람용 Claude Code · Antigravity 공개 프롬프트 쇼케이스 (`README.md`, 400 KB 이하 월·파트별 분할 마크다운 `claude/*.md` · `antigravity/*.md`, 기계 가독 정화 Raw 데이터셋 `data/{claude-and-antigravity,claude,antigravity,all-tools}.jsonl`)
 - **`references/`** — Chip Huyen 공식 저서·GitHub(`aie-book`)·블로그·Ch.5 도구 링크 15종(`chip-huyen-ai-engineering.md`), 핵심 논문 9종(`prompt-hierarchy-papers.md`), 보유 도서·논문 234건 `ISBN-13`·`DOI`·`arXiv` 검증 대장(`verified-library-catalog.md`) 라이브러리 *(사용자 추가 파일 영구 보존)*
 - **`prompt-hierarchy/`** — 최상위 통합 5계층 디렉터리(`README.md` + `00-L0`~`04-L4`별 규약·충돌해소·작성 템플릿 `LAYER_SPEC.md` & 전 저장소 목록 `LAYER_INDEX.md`)
