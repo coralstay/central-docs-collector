@@ -32,11 +32,11 @@
 # 전체 수집 실행 (사전 검증 테스트 26건 자동 통과 후 수집)
 central-docs
 
-# launchd / 주기 실행용: 로컬 Git 스냅샷 자동 커밋 + 경고 시 macOS 알림 (+ 선택적 원격 push)
-central-docs --git-snapshot --notify
-central-docs --git-snapshot --git-push --notify
+# 수동 온디맨드 수집 (기본 권장: 알림 꺼짐, 원할 때만 스냅샷 커밋 및 원격 push)
+central-docs --git-snapshot
+central-docs --git-snapshot --git-push
 
-# macOS launchd 백그라운드 자동 수집 설치 / 상태 확인 / 해제 (기본 3시간 주기)
+# (선택) macOS launchd 주기 실행 설치 / 상태 확인 / 해제 (알림 기본 OFF, --notify 명시 시에만 활성)
 central-docs --install-launchd
 central-docs --install-launchd --launchd-interval 3600 --git-push
 central-docs --launchd-status

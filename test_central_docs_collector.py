@@ -1092,9 +1092,14 @@ class TestFullCoverageEdgeCasesAndCLI(unittest.TestCase):
             self.assertEqual(pdata["Label"], collector.LAUNCHD_LABEL)
             self.assertEqual(pdata["StartInterval"], 3600)
             self.assertIn("--git-snapshot", pdata["ProgramArguments"])
-            self.assertIn("--notify", pdata["ProgramArguments"])
+            self.assertNotIn("--notify", pdata["ProgramArguments"])
             self.assertIn("--git-push", pdata["ProgramArguments"])
             self.assertTrue(any("bootstrap" in c.args[0] for c in m_run.call_args_list))
+
+            plist_notify = collector.install_launchd_agent(interval_seconds=3600, git_push=False, notify=True)
+            with plist_notify.open("rb") as f:
+                pdata_notify = plistlib.load(f)
+            self.assertIn("--notify", pdata_notify["ProgramArguments"])
 
             (mock_logs_dir / "central-docs.log").write_text("line1\nline2\n", encoding="utf-8")
             (mock_logs_dir / "central-docs.err.log").write_text("", encoding="utf-8")
@@ -1130,7 +1135,7 @@ class TestFullCoverageEdgeCasesAndCLI(unittest.TestCase):
             mock.patch.object(collector, "install_launchd_agent") as m_inst,
         ):
             collector.main()
-            m_inst.assert_called_once_with(interval_seconds=7200, git_push=True)
+            m_inst.assert_called_once_with(interval_seconds=7200, git_push=True, notify=False)
 
         with (
             mock.patch.object(sys, "argv", ["prog", "--uninstall-launchd"]),

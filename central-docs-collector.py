@@ -3721,11 +3721,14 @@ def send_macos_notification(title: str, message: str) -> None:
         )
 
 
-def install_launchd_agent(interval_seconds: int = 10800, git_push: bool = False) -> Path:  # ---- 22
+def install_launchd_agent(
+    interval_seconds: int = 10800, git_push: bool = False, notify: bool = False
+) -> Path:  # ---- 22
     """
     역할:
         macOS 사용자 LaunchAgent(`~/Library/LaunchAgents/com.coralstay.central-docs.plist`)를 생성하고
         `launchctl bootstrap`으로 등록하여 무인 백그라운드 자동 수집을 활성화합니다.
+        macOS 알림(`--notify`)은 기본 비활성화이며 명시적으로 요청한 경우에만 포함합니다.
     """
     if sys.platform != "darwin":
         raise RuntimeError("macOS(darwin) 환경에서만 --install-launchd를 지원합니다.")
@@ -3739,7 +3742,9 @@ def install_launchd_agent(interval_seconds: int = 10800, git_push: bool = False)
     bin_shim = Path.home() / "githubs" / "bin" / "central-docs"
     exec_path = bin_shim if bin_shim.exists() else Path(__file__).resolve()
 
-    prog_args = [str(exec_path), "--git-snapshot", "--notify"]
+    prog_args = [str(exec_path), "--git-snapshot"]
+    if notify:
+        prog_args.append("--notify")
     if git_push:
         prog_args.append("--git-push")
 
@@ -4557,7 +4562,11 @@ def main() -> None:
         run_self_tests(verbose=True)
 
     if args.install_launchd:
-        install_launchd_agent(interval_seconds=args.launchd_interval, git_push=args.git_push)
+        install_launchd_agent(
+            interval_seconds=args.launchd_interval,
+            git_push=args.git_push,
+            notify=args.notify,
+        )
         return
 
     if args.uninstall_launchd:
