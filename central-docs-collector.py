@@ -4011,7 +4011,7 @@ def generate_index_markdown(
         "| **전체 파일 색인** | [`INDEX.md`](./INDEX.md) | 6대 관점별·프로젝트별 전체 수집 파일 목록 및 해시 색인 |",
         "| **프롬프트 5계층 헌장** | [`PROMPT_HIERARCHY.md`](./PROMPT_HIERARCHY.md) · [`prompt-hierarchy/`](./prompt-hierarchy/) | `L0(헌법) > L1(저장소 맥락) > L2(스킬·훅) > L3(작업 의도) > L4(실행 흔적)` 5계층 분류 체계 |",
         "| **의사결정 통합 색인** | [`DECISIONS_INDEX.md`](./DECISIONS_INDEX.md) · [`by-repo/`](./by-repo/) | 저장소별 아키텍처 결정(ADR), 백로그 카드, 마찰(Friction)·Dead-end 및 서명 커밋 로그 |",
-        "| **보유 서재 234권 대장** | [`references/verified-library-catalog.md`](./references/verified-library-catalog.md) | 보유 도서 212권(`ISBN-13` 체크섬 100% 검증 + 판권 실물 OCR 25권) · 논문 13편(`DOI`/`arXiv`) · 전자책 9종 시계열 대장 |",
+        "| **보유 서재 234권 대장** | [`references/verified-library-catalog.md`](./references/verified-library-catalog.md) | 보유 도서 211권(`ISBN-13` 체크섬 100% 검증 + 판권지 실물 Vision OCR 206권) · 논문 13편(`DOI`/`arXiv`) · 전자책 10종 구매·소장 추정 대장 |",
         "| **핵심 문헌 읽기 노트** | [`references/README.md`](./references/README.md) | Chip Huyen *AI Engineering*(2025) 및 프롬프트 계층 설계 논문 9편 한국어 읽기 노트 (원문 PDF 미포함) |",
         "| **완전성 · 정화 감사** | [`COVERAGE_AUDIT.md`](./COVERAGE_AUDIT.md) | 워크스페이스 전수 분류 누락 `0건` 검증 및 다계층 민감정보·개인정보 정화(Redaction) 통계 |",
     ]
