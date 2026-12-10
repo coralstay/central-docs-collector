@@ -182,6 +182,7 @@
 # │ SAFE_EMAIL_DOMAINS           │ tuple[str, ...]         │ 마스킹에서 제외할 공개·로컬 안전 이메일 도메인 │
 # │ EMAIL_RE                     │ re.Pattern[str]         │ 개인 이메일 주소 탐지 및 비식별화 정규식       │
 # │ REDACTION_PATTERNS           │ tuple[tuple, ...]       │ 시크릿·PII·Drive링크·사설IP·비속어 정화 패턴표 │
+# │ SHOWCASE_MAX_MD_BYTES        │ int                     │ prompts/ 분할 마크다운 최대 바이트 상한(380KB) │
 # │ CollectedItem                │ @dataclass              │ 수집된 개별 파일의 메타데이터 및 원본 매핑 모델│
 # │ PromptRecord                 │ @dataclass              │ 추출된 단일 사용자 프롬프트의 시계열·출처 모델 │
 # └──────────────────────────────┴─────────────────────────┴────────────────────────────────────────────────┘
@@ -224,6 +225,9 @@
 # │ _wrap_markdown_code_block(text, lang)->list │ 본문 내 백틱 개수에 맞춰 외곽 코드블록 펜스 길이 동적 결정│
 # │ write_codex_memories_goals_archive() ->list │ ~/.codex SQLite 메모리·목표 테이블을 마크다운으로 추출    │
 # │ write_extracted_prompt_archives() -> list   │ 추출된 프롬프트로 4종 마크다운 아카이브 + 1종 JSONL 생성  │
+# │ _write_jsonl_records(path, recs) -> int     │ PromptRecord 리스트를 UTF-8 JSONL 파일로 기록·크기 반환   │
+# │ _write_chunked_tool_months(...) -> list     │ 도구별 프롬프트를 380KB 이하 월·파트 분할 마크다운 기록   │
+# │ write_public_prompts_showcase(...) -> Path  │ GitHub 웹 즉시 열람용 prompts/ 쇼케이스(MD+JSONL) 생성    │
 # │ _resolve_repo_bucket(...) -> str            │ 수집 항목·프롬프트를 by-repo/<저장소> 표준 버킷으로 귀속  │
 # │ classify_hierarchy_layer(...) -> str        │ 수집 항목을 L0~L4 프롬프트·컨텍스트 계층으로 분류         │
 # │ load_existing_prompt_records(path) -> list  │ 기존 JSONL 프롬프트 로드 (원본 TTL 삭제 대비 영구 보존)   │
@@ -2597,6 +2601,276 @@ def write_extracted_prompt_archives(target_dir: Path, records: list[PromptRecord
     return items
 
 
+SHOWCASE_MAX_MD_BYTES: int = 380 * 1024  # GitHub 마크다운 브라우저 렌더링 한계(512KB~1MB) 여유선
+
+
+def _write_jsonl_records(path: Path, records: list[PromptRecord]) -> int:
+    """정규화된 PromptRecord 리스트를 UTF-8 JSONL 파일로 기록하고 바이트 크기를 반환합니다."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as f:
+        for rec in records:
+            f.write(json.dumps(asdict(rec), ensure_ascii=False) + "\n")
+    return path.stat().st_size
+
+
+def _write_chunked_tool_months(
+    tool_dir: Path,
+    tool_slug: str,
+    tool_title: str,
+    records: list[PromptRecord],
+    max_md_bytes: int = SHOWCASE_MAX_MD_BYTES,
+    jsonl_name: str | None = None,
+) -> list[dict[str, object]]:
+    """
+    역할:
+        특정 도구의 프롬프트 레코드를 연-월(`YYYY-MM`) 단위로 묶고,
+        각 마크다운 파일이 `max_md_bytes`(기본 380 KB)를 넘지 않도록 자동 파트 분할해 기록합니다.
+    반환값:
+        list[dict[str, object]]: 생성된 각 마크다운 파일의 상대 경로·건수·기간·크기 메타데이터 목록
+    """
+    tool_dir.mkdir(parents=True, exist_ok=True)
+    by_month: dict[str, list[PromptRecord]] = {}
+    for rec in records:
+        ym = rec.timestamp_iso[:7] if len(rec.timestamp_iso) >= 7 and rec.timestamp_iso[4] == "-" else "unknown"
+        by_month.setdefault(ym, []).append(rec)
+
+    header_reserve = 2048
+    max_body_bytes = max(4096, max_md_bytes - header_reserve)
+    written: list[dict[str, object]] = []
+
+    for ym in sorted(by_month.keys()):
+        month_recs = by_month[ym]
+        blocks: list[tuple[PromptRecord, str, int]] = []
+        for idx, rec in enumerate(month_recs, start=1):
+            block_lines = [
+                f"### #{idx} · `{rec.timestamp_iso}` · `{rec.project}`",
+                "",
+                f"- **도구**: `{rec.tool}` | **채널**: `{rec.channel}` | **세션**: `{rec.session_id[:16]}`",
+                "",
+                *_wrap_markdown_code_block(rec.prompt_text, "text"),
+                "",
+            ]
+            block_str = "\n".join(block_lines)
+            blocks.append((rec, block_str, len(block_str.encode("utf-8"))))
+
+        chunks: list[list[tuple[PromptRecord, str, int]]] = []
+        cur_chunk: list[tuple[PromptRecord, str, int]] = []
+        cur_bytes = 0
+        for item in blocks:
+            b_size = item[2]
+            if cur_chunk and cur_bytes + b_size > max_body_bytes:
+                chunks.append(cur_chunk)
+                cur_chunk = [item]
+                cur_bytes = b_size
+            else:
+                cur_chunk.append(item)
+                cur_bytes += b_size
+        if cur_chunk:
+            chunks.append(cur_chunk)
+
+        total_parts = len(chunks)
+        filenames = [
+            f"{ym}.md" if total_parts == 1 else f"{ym}-part{p_idx}.md"
+            for p_idx in range(1, total_parts + 1)
+        ]
+
+        for p_idx, chunk in enumerate(chunks, start=1):
+            fname = filenames[p_idx - 1]
+            out_path = tool_dir / fname
+            first_ts = chunk[0][0].timestamp_iso
+            last_ts = chunk[-1][0].timestamp_iso
+
+            nav_parts = ["[← 프롬프트 쇼케이스 목차](../README.md)"]
+            if total_parts > 1:
+                if p_idx > 1:
+                    nav_parts.append(f"[← 이전 파트](./{filenames[p_idx - 2]})")
+                nav_parts.append(f"**Part {p_idx}/{total_parts}**")
+                if p_idx < total_parts:
+                    nav_parts.append(f"[다음 파트 →](./{filenames[p_idx]})")
+            nav_bar = " · ".join(nav_parts)
+
+            data_file = jsonl_name or f"{tool_slug}.jsonl"
+            part_label = f" (Part {p_idx}/{total_parts})" if total_parts > 1 else ""
+            lines: list[str] = [
+                f"# {tool_title} 프롬프트 — `{ym}`{part_label}",
+                "",
+                nav_bar,
+                "",
+                f"- **수록 건수**: **{len(chunk):,}건** (해당 월 전체 `{len(month_recs):,}건`)",
+                f"- **기간**: `{first_ts}` ~ `{last_ts}`",
+                f"- **정형 Raw 데이터셋**: [`{data_file}`](../data/{data_file})",
+                "",
+                "---",
+                "",
+            ]
+            for _, block_str, _ in chunk:
+                lines.append(block_str)
+            lines.extend(["---", "", nav_bar, ""])
+
+            out_path.write_text("\n".join(lines), encoding="utf-8")
+            written.append({
+                "tool": tool_title,
+                "tool_slug": tool_slug,
+                "ym": ym,
+                "part": p_idx,
+                "total_parts": total_parts,
+                "rel_path": f"./{tool_slug}/{fname}",
+                "count": len(chunk),
+                "first_ts": first_ts,
+                "last_ts": last_ts,
+                "size_bytes": out_path.stat().st_size,
+            })
+
+    return written
+
+
+def write_public_prompts_showcase(
+    target_dir: Path,
+    records: list[PromptRecord],
+    max_md_bytes: int = SHOWCASE_MAX_MD_BYTES,
+) -> Path:
+    """
+    역할:
+        GitHub 웹에서 브라우저 렌더링 한계 없이 모든 Claude Code · Antigravity 사용자 프롬프트를
+        바로 열람·다운로드할 수 있도록 `prompts/` 공개 쇼케이스 디렉터리를 생성합니다.
+        - `prompts/data/*.jsonl`: 기계 가독 정화 Raw 데이터셋 (Claude+Antigravity 통합/도구별/전체)
+        - `prompts/claude/*.md`, `prompts/antigravity/*.md`: 380 KB 이하 월·파트별 분할 마크다운
+        - `prompts/README.md`: 통계·스키마·월별 색인 대문 (GitHub 상대 경로 링크만 사용)
+    """
+    prompts_dir = target_dir / "prompts"
+    data_dir = prompts_dir / "data"
+    prompts_dir.mkdir(parents=True, exist_ok=True)
+    data_dir.mkdir(parents=True, exist_ok=True)
+
+    claude_recs = [r for r in records if r.tool == "Claude Code"]
+    agy_recs = [r for r in records if r.tool.startswith("Antigravity")]
+    ca_recs = [r for r in records if r.tool == "Claude Code" or r.tool.startswith("Antigravity")]
+    other_recs = [r for r in records if r.tool != "Claude Code" and not r.tool.startswith("Antigravity")]
+
+    ca_jsonl_sz = _write_jsonl_records(data_dir / "claude-and-antigravity.jsonl", ca_recs)
+    claude_jsonl_sz = _write_jsonl_records(data_dir / "claude.jsonl", claude_recs)
+    agy_jsonl_sz = _write_jsonl_records(data_dir / "antigravity.jsonl", agy_recs)
+    all_jsonl_sz = _write_jsonl_records(data_dir / "all-tools.jsonl", records)
+
+    claude_pages = _write_chunked_tool_months(
+        prompts_dir / "claude", "claude", "Claude Code", claude_recs, max_md_bytes=max_md_bytes
+    )
+    agy_pages = _write_chunked_tool_months(
+        prompts_dir / "antigravity", "antigravity", "Antigravity", agy_recs, max_md_bytes=max_md_bytes
+    )
+    other_pages: list[dict[str, object]] = []
+    if other_recs:
+        other_pages = _write_chunked_tool_months(
+            prompts_dir / "other",
+            "other",
+            "Codex · Cursor",
+            other_recs,
+            max_md_bytes=max_md_bytes,
+            jsonl_name="all-tools.jsonl",
+        )
+
+    now_str = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
+    date_span = f"`{ca_recs[0].timestamp_iso}` ~ `{ca_recs[-1].timestamp_iso}`" if ca_recs else "`-`"
+
+    readme_lines: list[str] = [
+        "# 💬 Claude Code · Antigravity 전체 사용자 프롬프트 공개 아카이브",
+        "",
+        "지금까지 작업하며 직접 작성한 **Claude Code**와 **Antigravity**의 모든 사용자 프롬프트를 전수 수집·중복 제거·민감정보 정화(Redaction)하여 공개하는 아카이브입니다.",
+        "GitHub 웹 브라우저에서 깨짐 없이 바로 읽을 수 있도록 **모든 마크다운 파일을 400 KB 이하 월·파트별로 자동 분할**하고, 기계 분석용 **정형 JSONL 데이터셋**을 함께 제공합니다.",
+        "",
+        f"- **최종 갱신**: `{now_str}`",
+        f"- **Claude Code + Antigravity 총합**: **{len(ca_recs):,}건** (기간: {date_span})",
+        f"  - **Claude Code**: **{len(claude_recs):,}건** (`{len(claude_pages)}`개 마크다운 파일)",
+        f"  - **Antigravity**: **{len(agy_recs):,}건** (`{len(agy_pages)}`개 마크다운 파일)",
+        f"- **보조 도구 (Codex · Cursor 포함 전체)**: **{len(records):,}건** (보조 `{len(other_recs):,}건`)",
+        "- **상위 아카이브**: [`central-docs` 루트](../README.md) · [`PROMPT_HIERARCHY.md`](../PROMPT_HIERARCHY.md) · [`COVERAGE_AUDIT.md`](../COVERAGE_AUDIT.md)",
+        "",
+        "---",
+        "",
+        "## 📦 1. 정형 Raw 데이터셋 (JSONL — 기계 분석 · RAG · 평가용)",
+        "",
+        "| 파일 | 범위 | 건수 | 크기 |",
+        "| :--- | :--- | ---: | ---: |",
+        f"| [`data/claude-and-antigravity.jsonl`](./data/claude-and-antigravity.jsonl) | **Claude Code + Antigravity 통합** | **{len(ca_recs):,}건** | {format_size(ca_jsonl_sz)} |",
+        f"| [`data/claude.jsonl`](./data/claude.jsonl) | Claude Code 전용 | **{len(claude_recs):,}건** | {format_size(claude_jsonl_sz)} |",
+        f"| [`data/antigravity.jsonl`](./data/antigravity.jsonl) | Antigravity 전용 | **{len(agy_recs):,}건** | {format_size(agy_jsonl_sz)} |",
+        f"| [`data/all-tools.jsonl`](./data/all-tools.jsonl) | 전체 4개 도구 통합 (Codex · Cursor 포함) | **{len(records):,}건** | {format_size(all_jsonl_sz)} |",
+        "",
+        "**JSONL 1줄 스키마 (고정 8개 키)**:",
+        "`timestamp_iso` · `sort_ts` · `tool` · `channel` · `project` · `session_id` · `source_path` · `prompt_text`",
+        "",
+        "---",
+        "",
+        "## 🤖 2. Claude Code 월별 프롬프트 (GitHub 웹 즉시 열람)",
+        "",
+        "| 연-월 | 파트 | 파일 | 건수 | 기간 | 크기 |",
+        "| :--- | :---: | :--- | ---: | :--- | ---: |",
+    ]
+    if not claude_pages:
+        readme_lines.append("| `-` | `-` | _수록된 Claude Code 프롬프트 없음_ | 0건 | `-` | 0 B |")
+    else:
+        for pg in claude_pages:
+            part_txt = f"{pg['part']}/{pg['total_parts']}" if int(pg["total_parts"]) > 1 else "단일"
+            readme_lines.append(
+                f"| `{pg['ym']}` | {part_txt} | [`{pg['rel_path']}`]({pg['rel_path']}) | "
+                f"**{int(pg['count']):,}건** | `{str(pg['first_ts'])[:10]}` ~ `{str(pg['last_ts'])[:10]}` | "
+                f"{format_size(int(pg['size_bytes']))} |"
+            )
+
+    readme_lines.extend([
+        "",
+        "---",
+        "",
+        "## 🚀 3. Antigravity 월별 프롬프트 (GitHub 웹 즉시 열람)",
+        "",
+        "| 연-월 | 파트 | 파일 | 건수 | 기간 | 크기 |",
+        "| :--- | :---: | :--- | ---: | :--- | ---: |",
+    ])
+    if not agy_pages:
+        readme_lines.append("| `-` | `-` | _수록된 Antigravity 프롬프트 없음_ | 0건 | `-` | 0 B |")
+    else:
+        for pg in agy_pages:
+            part_txt = f"{pg['part']}/{pg['total_parts']}" if int(pg["total_parts"]) > 1 else "단일"
+            readme_lines.append(
+                f"| `{pg['ym']}` | {part_txt} | [`{pg['rel_path']}`]({pg['rel_path']}) | "
+                f"**{int(pg['count']):,}건** | `{str(pg['first_ts'])[:10]}` ~ `{str(pg['last_ts'])[:10]}` | "
+                f"{format_size(int(pg['size_bytes']))} |"
+            )
+
+    if other_pages:
+        readme_lines.extend([
+            "",
+            "---",
+            "",
+            "## 🧭 4. 보조 도구 (Codex · Cursor)",
+            "",
+            "| 연-월 | 파일 | 건수 | 크기 |",
+            "| :--- | :--- | ---: | ---: |",
+        ])
+        for pg in other_pages:
+            readme_lines.append(
+                f"| `{pg['ym']}` | [`{pg['rel_path']}`]({pg['rel_path']}) | "
+                f"**{int(pg['count']):,}건** | {format_size(int(pg['size_bytes']))} |"
+            )
+
+    readme_lines.extend([
+        "",
+        "---",
+        "",
+        "## 🛡️ 수집 · 중복 제거 · 공개 정화 원칙",
+        "",
+        "- **전문 우선 + Append-only 보존**: `history.jsonl` 축약본보다 원본 세션 트랜스크립트를 우선 스캔하고, 직전 JSONL 원장을 승계 병합해 30일 TTL 삭제분도 영구 보존합니다.",
+        "- **서브에이전트·시스템 노이즈 배제**: 서브에이전트 위임 로그(`subagents/agent-*.jsonl`), 중단 마커, 단순 제어어(`clear`/`exit` 등)는 제외하고 사람이 직접 입력한 프롬프트만 추출합니다.",
+        "- **공개 안전 정화(Redaction)**: 로컬 원본 파일은 일절 수정하지 않으며, 공개 저장소 기록 시 개인키·API 시크릿·JWT·이메일·전화번호·사설 IP·로컬 계정명·제3자 실명을 자동 마스킹합니다.",
+        "- **수동 갱신 명령**: `central-docs --git-snapshot --git-push`",
+        "",
+    ])
+
+    readme_path = prompts_dir / "README.md"
+    readme_path.write_text("\n".join(readme_lines), encoding="utf-8")
+    return readme_path
+
+
 def _resolve_repo_bucket(project: str, display_rel_path: str, known_repos: set[str]) -> str:
     """
     역할:
@@ -3916,6 +4190,7 @@ def generate_index_markdown(
         lines.extend([
             "## ⚡ 프롬프트 통합 아카이브 바로가기",
             "",
+            f"- 💬 **[Claude · Antigravity 공개 프롬프트 쇼케이스 (`prompts/README.md`)]({_to_file_uri(target_dir / 'prompts' / 'README.md')})** — 400 KB 이하 월·파트별 분할 마크다운 + 정화 Raw JSONL",
             f"- 🕒 **[전체 AI 프롬프트 시계열 통합본 열기]({_to_file_uri(target_dir / 'prompt__EXTRACTED__ALL_PROMPTS_TIMELINE.md')})**",
             f"- 🤖 **[Claude Code 프로젝트별 프롬프트 모음 열기]({_to_file_uri(target_dir / 'prompt__EXTRACTED__CLAUDE_PROMPTS_BY_PROJECT.md')})**",
             f"- 🚀 **[Antigravity & Gemini 세션별 프롬프트 모음 열기]({_to_file_uri(target_dir / 'prompt__EXTRACTED__ANTIGRAVITY_GEMINI_PROMPTS.md')})**",
@@ -4022,7 +4297,8 @@ def generate_index_markdown(
     ]
     if include_global:
         readme_lines.extend([
-            "| **프롬프트 시계열 원장** | [`prompt__EXTRACTED__ALL_PROMPTS_TIMELINE.md`](./prompt__EXTRACTED__ALL_PROMPTS_TIMELINE.md) | 도구·프로젝트 횡단 전체 사용자 프롬프트 시계열 통합본 |",
+            "| **프롬프트 공개 쇼케이스** | [`prompts/README.md`](./prompts/README.md) · [`prompts/data/claude-and-antigravity.jsonl`](./prompts/data/claude-and-antigravity.jsonl) | **Claude Code · Antigravity 전체 프롬프트** — GitHub 웹 즉시 렌더링용 400 KB 이하 월별 분할 마크다운 + 정화 Raw JSONL |",
+            "| **프롬프트 시계열 원장** | [`prompt__EXTRACTED__ALL_PROMPTS_TIMELINE.md`](./prompt__EXTRACTED__ALL_PROMPTS_TIMELINE.md) | 도구·프로젝트 횡단 전체 사용자 프롬프트 단일 통합본 |",
             "| **정규화 데이터셋** | [`prompt__EXTRACTED__ALL_PROMPTS_DATASET.jsonl`](./prompt__EXTRACTED__ALL_PROMPTS_DATASET.jsonl) | 정화 완료된 전체 프롬프트 정규화 JSONL 데이터셋 |",
         ])
     readme_lines.extend([
@@ -4093,7 +4369,7 @@ def _clean_previous_managed_files(target_dir: Path, manifest_path: Path, clean_a
     반환값:
         None
     """
-    for managed_dir in ("by-repo", "prompt-hierarchy"):
+    for managed_dir in ("by-repo", "prompt-hierarchy", "prompts"):
         mdir = target_dir / managed_dir
         if mdir.is_dir():
             shutil.rmtree(mdir)
@@ -4266,6 +4542,7 @@ def collect_all(  # ---- 12
                 rec.source_path = _mask_home_username(rec.source_path)
         preserved_prompt_count = max(0, len(prompt_records) - len(live_prompts))
         collected_items.extend(write_extracted_prompt_archives(target_dir, prompt_records))
+        write_public_prompts_showcase(target_dir, prompt_records)
 
     for it in collected_items:
         if not it.hierarchy_layer:
@@ -4627,6 +4904,7 @@ def main() -> None:
         print(f"  - Antigravity 세션별 : {target_dir / 'prompt__EXTRACTED__ANTIGRAVITY_GEMINI_PROMPTS.md'}")
         print(f"  - Codex · Cursor 모음: {target_dir / 'prompt__EXTRACTED__CODEX_CURSOR_PROMPTS.md'}")
         print(f"  - 통합 JSONL 데이터셋 : {target_dir / 'prompt__EXTRACTED__ALL_PROMPTS_DATASET.jsonl'}")
+        print(f"  - 공개 쇼케이스 대문  : {target_dir / 'prompts' / 'README.md'}")
 
     print(f"\n✨ 완료! 총 {len(items)}개의 파일이 '{target_dir}' (평탄 + by-repo/ 저장소별 폴더)에 수집되었습니다.")
     print(f"   📑 통합 목차 및 출처 인덱스 : {index_path}")

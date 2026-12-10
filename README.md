@@ -6,6 +6,7 @@
 
 ## 주요 산출물 (`~/central-docs/`)
 
+- **`prompts/`** — GitHub 웹 즉시 열람용 Claude Code · Antigravity 공개 프롬프트 쇼케이스 (`README.md`, 400 KB 이하 월·파트별 분할 마크다운 `claude/*.md` · `antigravity/*.md`, 기계 가독 정화 Raw 데이터셋 `data/{claude-and-antigravity,claude,antigravity,all-tools}.jsonl`)
 - **`references/`** — Chip Huyen 공식 저서·GitHub(`aie-book`)·블로그·Ch.5 도구 링크 15종(`chip-huyen-ai-engineering.md`), 핵심 논문 9종(`prompt-hierarchy-papers.md`), 보유 도서·논문 234건 `ISBN-13`·`DOI`·`arXiv` 검증 대장(`verified-library-catalog.md`) 라이브러리 *(사용자 추가 파일 영구 보존)*
 - **`prompt-hierarchy/`** — 최상위 통합 5계층 디렉터리(`README.md` + `00-L0`~`04-L4`별 규약·충돌해소·작성 템플릿 `LAYER_SPEC.md` & 전 저장소 목록 `LAYER_INDEX.md`)
 - **`PROMPT_HIERARCHY.md`** — L0~L4 프롬프트·컨텍스트 5계층 구조 현황 요약 인덱스
@@ -29,7 +30,7 @@
 ## 빠른 실행
 
 ```bash
-# 전체 수집 실행 (사전 검증 테스트 26건 자동 통과 후 수집)
+# 전체 수집 실행 (사전 검증 테스트 28건 자동 통과 후 수집)
 central-docs
 
 # 수동 온디맨드 수집 (기본 권장: 알림 꺼짐, 원할 때만 스냅샷 커밋 및 원격 push)

@@ -1239,6 +1239,75 @@ class TestFullCoverageEdgeCasesAndCLI(unittest.TestCase):
         flat_cat = (self.target / "design__freeride__doctree__docs__VERIFIED_LIBRARY_CATALOG.md").read_text(encoding="utf-8")
         self.assertIn("[REDACTED_PHONE]", flat_cat)
 
+    def test_public_prompts_showcase_chunks_and_jsonl(self) -> None:
+        """prompts/ 쇼케이스가 400KB 제한 이하로 자동 분할되고 JSONL 4종과 상대 링크를 정확히 생성하는지 검증"""
+        records = [
+            collector.PromptRecord(
+                timestamp_iso="2026-09-01 10:00:00",
+                sort_ts=1788224400.0,
+                tool="Claude Code",
+                channel="project-transcript",
+                project="dev-tools/central-docs-collector",
+                session_id="claude-sess-1",
+                source_path="~/.claude/projects/a.jsonl",
+                prompt_text="첫 번째 클로드 프롬프트 " + ("A" * 3000),
+            ),
+            collector.PromptRecord(
+                timestamp_iso="2026-09-02 11:00:00",
+                sort_ts=1788314400.0,
+                tool="Claude Code",
+                channel="project-transcript",
+                project="dev-tools/central-docs-collector",
+                session_id="claude-sess-2",
+                source_path="~/.claude/projects/b.jsonl",
+                prompt_text="두 번째 클로드 프롬프트 " + ("B" * 3000),
+            ),
+            collector.PromptRecord(
+                timestamp_iso="2026-10-15 09:30:00",
+                sort_ts=1792024200.0,
+                tool="Antigravity CLI",
+                channel="brain-transcript",
+                project="githubs",
+                session_id="agy-sess-1",
+                source_path="~/.gemini/antigravity-cli/brain/1/transcript.jsonl",
+                prompt_text="안티그래비티 프롬프트 본문\n```python\nprint(1)\n```",
+            ),
+            collector.PromptRecord(
+                timestamp_iso="2026-11-03 14:00:00",
+                sort_ts=1793682000.0,
+                tool="Codex",
+                channel="codex-session",
+                project="githubs",
+                session_id="codex-sess-1",
+                source_path="~/.codex/sessions/c.jsonl",
+                prompt_text="코덱스 보조 프롬프트",
+            ),
+        ]
+        # max_md_bytes를 작게(7 KB) 주어 2026-09가 part1 / part2로 자동 분할되는지 검증
+        readme_path = collector.write_public_prompts_showcase(
+            self.target, records, max_md_bytes=7 * 1024
+        )
+        self.assertTrue(readme_path.is_file())
+        readme_txt = readme_path.read_text(encoding="utf-8")
+        self.assertNotIn("file://", readme_txt)
+        self.assertIn("./claude/2026-09-part1.md", readme_txt)
+        self.assertIn("./claude/2026-09-part2.md", readme_txt)
+        self.assertIn("./antigravity/2026-10.md", readme_txt)
+        self.assertIn("./other/2026-11.md", readme_txt)
+
+        p1 = (self.target / "prompts" / "claude" / "2026-09-part1.md").read_text(encoding="utf-8")
+        p2 = (self.target / "prompts" / "claude" / "2026-09-part2.md").read_text(encoding="utf-8")
+        self.assertIn("[다음 파트 →](./2026-09-part2.md)", p1)
+        self.assertIn("[← 이전 파트](./2026-09-part1.md)", p2)
+        other_md = (self.target / "prompts" / "other" / "2026-11.md").read_text(encoding="utf-8")
+        self.assertIn("../data/all-tools.jsonl", other_md)
+
+        data_dir = self.target / "prompts" / "data"
+        self.assertEqual(len((data_dir / "claude-and-antigravity.jsonl").read_text(encoding="utf-8").splitlines()), 3)
+        self.assertEqual(len((data_dir / "claude.jsonl").read_text(encoding="utf-8").splitlines()), 2)
+        self.assertEqual(len((data_dir / "antigravity.jsonl").read_text(encoding="utf-8").splitlines()), 1)
+        self.assertEqual(len((data_dir / "all-tools.jsonl").read_text(encoding="utf-8").splitlines()), 4)
+
 
 if __name__ == "__main__":
     unittest.main()
