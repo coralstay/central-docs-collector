@@ -7,9 +7,13 @@
 # created_date: '2026-11-06'
 # updated_date: '2026-12-11'
 # ---
-# [설계 메모]
-# 기존 배너 정보: File Name = test_central_docs_collector.py.
-# Description: central-docs-collector.py 에 대한 단위 및 통합 테스트 스위트
+# [왜] central-docs-collector.py의 시크릿 차단, 6대 관점 분류, 평탄화, 프롬프트·궤적 추출,
+#   공개 정화, 멱등성·결정성·경계 안전성 불변식이 코드 변경 시 회귀하지 않도록 고정한다.
+# [동작] 격리된 임시 워크스페이스와 모의 글로벌 AI 경로를 준비해 단위·통합·회귀 시나리오를 실행하고
+#   출력 파일 구조, 바이트 동일성, 보안 차단, AST 명세표 일치 여부를 단언한다.
+# [확인] python3 -m unittest test_central_docs_collector.py, pytest -p no:cacheprovider, central-docs --test로 검증한다.
+# [한계] 실제 시스템 launchd 등록과 외부 원격 Git push는 실행하지 않고 모킹 또는 로컬 bare 저장소로 대체한다.
+#   대규모 무작위 입력에 대한 프로퍼티 기반 검증은 test_properties_central_docs_collector.py가 담당한다.
 from __future__ import annotations
 
 import ast
@@ -19,12 +23,14 @@ import io
 import json
 import os
 import plistlib
+import random
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import unicodedata
 import unittest
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -1564,6 +1570,344 @@ class TestFullCoverageEdgeCasesAndCLI(unittest.TestCase):
         self.assertTrue(p1.is_file() and p2.is_file())
         self.assertIn("[다음 파트 →]", p1.read_text(encoding="utf-8"))
         self.assertIn("[← 이전 파트]", p2.read_text(encoding="utf-8"))
+
+
+class TestIdempotencyDeterminismAndEdgeRegressions(unittest.TestCase):
+    """2회 연속 실행 바이트 멱등성, 탐색 순서 독립 결정성 및 경계 회귀 테스트"""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.ws = self.root / "githubs"
+        self.target = self.root / "central-docs"
+        self.ws.mkdir(parents=True)
+
+    def tearDown(self) -> None:
+        # 읽기 전용 테스트 파일이 남아 있어도 TemporaryDirectory 정리가 실패하지 않도록 권한 복구
+        for p in self.root.rglob("*"):
+            if not p.is_symlink():
+                with contextlib.suppress(OSError):
+                    p.chmod(0o755 if p.is_dir() else 0o644)
+        self.tmp.cleanup()
+
+    def _touch(self, base: Path, rel_path: str, content: str = "sample") -> Path:
+        p = base / rel_path
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+        return p
+
+    @staticmethod
+    def _snapshot_tree(root: Path) -> tuple[dict[str, bytes], dict[str, int]]:
+        data: dict[str, bytes] = {}
+        mtimes: dict[str, int] = {}
+        for p in sorted(root.rglob("*")):
+            if ".git" in p.parts:
+                continue
+            if p.is_file():
+                rel = p.relative_to(root).as_posix()
+                data[rel] = p.read_bytes()
+                mtimes[rel] = p.stat().st_mtime_ns
+        return data, mtimes
+
+    def test_collect_all_byte_idempotency_and_zero_churn_on_rerun(self) -> None:
+        # NFD 한글, 공백 경로, *.bak 파일/폴더, 깨진 심볼릭 링크, 빈 파일, 읽기 전용 파일 혼재 워크스페이스
+        dec_f = self._touch(self.ws, "proj-a/backlog/decisions/decision-1 - 멱등성 검증.md", "# ADR 1\n")
+        self._touch(self.ws, "proj-a/" + unicodedata.normalize("NFD", "설계-결정.md"), "# NFD 한글 설계 결정\n")
+        ro_file = self._touch(self.ws, "proj-a/README.md", "# Read-Only Proj A\n")
+        ro_file.chmod(0o444)
+        self._touch(self.ws, "proj-a/README.md.bak", "quarantined bak file\n")
+        self._touch(self.ws, "proj-a/old.bak/README.md", "quarantined bak dir\n")
+        self._touch(self.ws, "proj-a/empty.md", "")
+        (self.ws / "proj-a/broken-link.md").symlink_to("/nonexistent/central-docs/nowhere.md")
+        loop_a = self.ws / "proj-a/loop-a.md"
+        loop_b = self.ws / "proj-a/loop-b.md"
+        loop_a.symlink_to(loop_b)
+        loop_b.symlink_to(loop_a)
+
+        # 민감정보가 포함된 프롬프트·궤적 모의 글로벌 경로
+        mock_claude = self.root / ".claude_idem"
+        mock_gemini = self.root / ".gemini_idem"
+        empty = self.root / ".empty_idem"
+        empty.mkdir()
+        fake_phone = "010-" + "5555-6666"
+        self._touch(
+            mock_claude,
+            "history.jsonl",
+            json.dumps(
+                {
+                    "display": f"연락처 {fake_phone} 정화 멱등성 확인",
+                    "timestamp": 1791000000000,
+                    "project": str(self.ws / "proj-a"),
+                    "sessionId": "sess-idem-1",
+                },
+                ensure_ascii=False,
+            )
+            + "\n",
+        )
+        self._touch(
+            mock_gemini,
+            "antigravity-cli/history.jsonl",
+            json.dumps(
+                {
+                    "conversationId": "conv-idem-1",
+                    "workspace": str(self.ws / "proj-a"),
+                    "timestamp": "2026-12-10T09:00:00Z",
+                    "display": f"궤적 {fake_phone} 점검",
+                },
+                ensure_ascii=False,
+            )
+            + "\n",
+        )
+        self._touch(
+            mock_gemini,
+            "antigravity-cli/brain/conv-idem-1/.system_generated/logs/transcript_full.jsonl",
+            "\n".join([
+                json.dumps({
+                    "step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+                    "created_at": "2026-12-10T09:00:00Z",
+                    "content": f"<USER_REQUEST>\n궤적 {fake_phone} 점검\n</USER_REQUEST>",
+                }, ensure_ascii=False),
+                json.dumps({
+                    "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-10T09:00:02Z",
+                    "content": f"점검 완료: {fake_phone}",
+                }, ensure_ascii=False),
+            ]),
+        )
+
+        t1 = datetime(2026, 12, 11, 10, 0, 0, tzinfo=UTC)
+        t2 = t1 + timedelta(minutes=3, seconds=17)
+
+        class _FixedDateTime(datetime):
+            current = t1
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls.current if tz is None else cls.current.astimezone(tz)
+
+        with (
+            mock.patch.object(collector, "CLAUDE_HOME", mock_claude),
+            mock.patch.object(collector, "GEMINI_HOME", mock_gemini),
+            mock.patch.object(collector, "CODEX_HOME", empty),
+            mock.patch.object(collector, "CURSOR_HOME", empty),
+            mock.patch.object(collector, "datetime", _FixedDateTime),
+        ):
+            items1, p1, _, manifest_path = collector.collect_all(
+                self.ws, self.target, include_global=True, git_snapshot=True, sanitize=True
+            )
+            snap1, mtime1 = self._snapshot_tree(self.target)
+
+            # 3분 17초 뒤 동일 상태로 2회차 수집 실행
+            _FixedDateTime.current = t2
+            items2, p2, _, _ = collector.collect_all(
+                self.ws, self.target, include_global=True, git_snapshot=True, sanitize=True
+            )
+            snap2, mtime2 = self._snapshot_tree(self.target)
+
+            # 1) 모든 산출물 파일 바이트 및 mtime 완전 일치 (불필요한 재기록 0건)
+            self.assertEqual(snap1, snap2)
+            self.assertEqual(mtime1, mtime2)
+            self.assertEqual(len(items1), len(items2))
+            self.assertEqual(p1, p2)
+            self.assertEqual(p1, 2)
+
+            # 2) NFD 한글 파일 포함에도 미분류 경고 0건, *.bak 완전 제외, 임시파일 잔류 0건
+            mdata = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(mdata["audit_warnings"], [])
+            self.assertEqual(mdata["preserved_prompt_count"], 0)
+            self.assertFalse(any(".bak" in rel for rel in snap2))
+            self.assertFalse(any(".cdc_tmp_" in rel for rel in snap2))
+
+            # 3) --git-snapshot 2회차는 변경 사항이 없으므로 커밋 1건만 유지
+            commit_cnt = subprocess.run(
+                ["git", "-C", str(self.target), "rev-list", "--count", "HEAD"],
+                capture_output=True, text=True, check=True,
+            ).stdout.strip()
+            self.assertEqual(commit_cnt, "1")
+
+            # 4) 원본 파일 1건 수정 후 3회차 실행 -> 변경분만 갱신되고 스냅샷 커밋 2건으로 증가
+            dec_f.write_text("# ADR 1 (개정)\n", encoding="utf-8")
+            _FixedDateTime.current = t2 + timedelta(minutes=1)
+            collector.collect_all(
+                self.ws, self.target, include_global=True, git_snapshot=True, sanitize=True
+            )
+            commit_cnt_after_edit = subprocess.run(
+                ["git", "-C", str(self.target), "rev-list", "--count", "HEAD"],
+                capture_output=True, text=True, check=True,
+            ).stdout.strip()
+            self.assertEqual(commit_cnt_after_edit, "2")
+
+            # 5) 원본 파일 삭제 후 4회차 실행 -> 평탄·by-repo·prompt-hierarchy 잔여 파일 모두 정리
+            dec_f.unlink()
+            _FixedDateTime.current = t2 + timedelta(minutes=2)
+            collector.collect_all(
+                self.ws, self.target, include_global=True, git_snapshot=False, sanitize=True
+            )
+            snap4, _ = self._snapshot_tree(self.target)
+            self.assertFalse(any("decision-1_-_멱등성_검증.md" in rel for rel in snap4))
+
+    def test_sanitized_prompt_dedup_on_rerun_and_blocked_sources(self) -> None:
+        self._touch(self.ws, "proj/README.md", "# Proj\n")
+        mock_claude = self.root / ".claude_dedup"
+        mock_gemini = self.root / ".gemini_dedup"
+        empty = self.root / ".empty_dedup"
+        empty.mkdir()
+
+        fake_api = "AKIA" + "IOSFODNN7EXAMPLE"
+        fake_email = "privateuser" + "@" + "gmail.com"
+        self._touch(
+            mock_claude,
+            "history.jsonl",
+            json.dumps(
+                {
+                    "display": f"키 {fake_api} 메일 {fake_email} 확인해줘",
+                    "timestamp": 1791100000000,
+                    "project": str(self.ws / "proj"),
+                    "sessionId": "s-dedup",
+                },
+                ensure_ascii=False,
+            )
+            + "\n",
+        )
+        # .bak 스탠드업 및 차단된 브레인 경로(cbfbdc01-*)는 프롬프트·글로벌 스캔 모두에서 제외되어야 함
+        self._touch(mock_claude, "hooks-logs/standup/2026-12-10.bak.md", "# backup standup\n")
+        self._touch(mock_claude, "projects/proj/secret.bak.jsonl", json.dumps({"type": "user", "message": {"content": "백업 유출 금지"}}) + "\n")
+        self._touch(
+            mock_gemini,
+            "antigravity-cli/brain/cbfbdc01-blocked/.system_generated/logs/transcript.jsonl",
+            json.dumps({"type": "USER_INPUT", "content": "<USER_REQUEST>\n차단 브레인 프롬프트\n</USER_REQUEST>"}) + "\n",
+        )
+
+        with (
+            mock.patch.object(collector, "CLAUDE_HOME", mock_claude),
+            mock.patch.object(collector, "GEMINI_HOME", mock_gemini),
+            mock.patch.object(collector, "CODEX_HOME", empty),
+            mock.patch.object(collector, "CURSOR_HOME", empty),
+        ):
+            items1, c1, _, _ = collector.collect_all(self.ws, self.target, include_global=True, sanitize=True)
+            _, c2, _, _ = collector.collect_all(self.ws, self.target, include_global=True, sanitize=True)
+            _, c3, _, _ = collector.collect_all(self.ws, self.target, include_global=True, sanitize=True)
+
+        self.assertEqual((c1, c2, c3), (1, 1, 1))
+        self.assertFalse(any(".bak" in it.flat_filename for it in items1))
+        ds_lines = (self.target / "prompt__EXTRACTED__ALL_PROMPTS_DATASET.jsonl").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(ds_lines), 1)
+        self.assertNotIn("백업 유출 금지", ds_lines[0])
+        self.assertNotIn("차단 브레인 프롬프트", ds_lines[0])
+        self.assertIn("[REDACTED_API_KEY]", ds_lines[0])
+        self.assertIn("[REDACTED_EMAIL]", ds_lines[0])
+
+    def test_determinism_independent_of_os_walk_order(self) -> None:
+        # 공백/언더스코어 충돌 쌍을 포함한 중첩 트리 구성
+        self._touch(self.ws, "alpha/docs/my note.md", "# Space version\n")
+        self._touch(self.ws, "alpha/docs/my_note.md", "# Underscore version\n")
+        self._touch(self.ws, "beta/backlog/decisions/decision-1 - 결정.md", "# Beta ADR\n")
+        self._touch(self.ws, "beta/README.md", "# Beta\n")
+        self._touch(self.ws, "gamma/.github/workflows/ci.yml", "name: ci\n")
+
+        fixed_now = datetime(2026, 12, 11, 12, 0, 0, tzinfo=UTC)
+
+        class _FrozenDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fixed_now if tz is None else fixed_now.astimezone(tz)
+
+        real_walk = os.walk
+
+        def make_shuffled_walk(seed: int):
+            rng = random.Random(seed)
+
+            def _walk(top, *args, **kwargs):
+                for dirpath, dirnames, filenames in real_walk(top, *args, **kwargs):
+                    rng.shuffle(dirnames)
+                    rng.shuffle(filenames)
+                    yield dirpath, dirnames, filenames
+
+            return _walk
+
+        target_a = self.root / "target-order-a"
+        target_b = self.root / "target-order-b"
+        with mock.patch.object(collector, "datetime", _FrozenDateTime):
+            with mock.patch.object(collector.os, "walk", side_effect=make_shuffled_walk(11)):
+                items_a, _, _, _ = collector.collect_all(self.ws, target_a, include_global=False, sanitize=True)
+            with mock.patch.object(collector.os, "walk", side_effect=make_shuffled_walk(999)):
+                items_b, _, _, _ = collector.collect_all(self.ws, target_b, include_global=False, sanitize=True)
+
+        self.assertEqual([i.flat_filename for i in items_a], [i.flat_filename for i in items_b])
+        self.assertEqual([i.sha256 for i in items_a], [i.sha256 for i in items_b])
+        snap_a, _ = self._snapshot_tree(target_a)
+        snap_b, _ = self._snapshot_tree(target_b)
+        self.assertEqual(set(snap_a.keys()), set(snap_b.keys()))
+        norm_a = {
+            k: v.replace(str(target_a).encode(), b"<TARGET>").replace(str(target_a.resolve()).encode(), b"<TARGET>")
+            for k, v in snap_a.items()
+        }
+        norm_b = {
+            k: v.replace(str(target_b).encode(), b"<TARGET>").replace(str(target_b.resolve()).encode(), b"<TARGET>")
+            for k, v in snap_b.items()
+        }
+        self.assertEqual(norm_a, norm_b)
+
+    def test_edge_cases_long_ext_corrupt_manifest_broken_target_symlinks_and_trajectories(self) -> None:
+        # 1) 매우 긴 확장자 및 제어문자가 포함된 경로에서도 MAX_FLAT_FILENAME_BYTES 불변식 보장
+        huge_ext_path = "proj/sub/file." + ("x" * 300)
+        flat_huge = collector.build_flat_filename("design", "workspace", huge_ext_path)
+        self.assertLessEqual(len(flat_huge.encode("utf-8")), collector.MAX_FLAT_FILENAME_BYTES)
+        ctrl_flat = collector.build_flat_filename("design", "workspace", "proj/a\nb\rc\x00d.md")
+        self.assertNotIn("\n", ctrl_flat)
+        self.assertNotIn("\r", ctrl_flat)
+        self.assertNotIn("\x00", ctrl_flat)
+
+        # 2) 손상된 MANIFEST.json 및 비객체 JSON 대상 키워드 검색 무크래시
+        self.target.mkdir(parents=True, exist_ok=True)
+        for bad_json in ("{BROKEN", "[]"):
+            (self.target / "MANIFEST.json").write_text(bad_json, encoding="utf-8")
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                collector.run_keyword_search(self.target, "anything")
+            self.assertIn("읽거나 파싱할 수 없습니다", buf.getvalue())
+
+        # 3) 타겟 폴더에 깨진 심볼릭 링크·관리 디렉터리 자리에 심볼릭 링크가 있어도 안전 정리 후 정상 수집
+        self._touch(self.ws, "proj/README.md", "# OK\n")
+        (self.target / "by-repo").symlink_to("/nonexistent/by-repo")
+        (self.target / "decision__broken_orphan.md").symlink_to("/nonexistent/orphan.md")
+        (self.target / "custom_broken_link").symlink_to("/nonexistent/custom.txt")
+        collector.collect_all(self.ws, self.target, include_global=False, clean_all=True)
+        self.assertTrue((self.target / "by-repo").is_dir())
+        self.assertFalse((self.target / "by-repo").is_symlink())
+        self.assertFalse((self.target / "decision__broken_orphan.md").is_symlink())
+        self.assertFalse((self.target / "custom_broken_link").is_symlink())
+
+        # 4) 읽기 불가 파일(chmod 000)이 있어도 수집 전체가 크래시하지 않음 (non-root 환경)
+        unreadable = self._touch(self.ws, "proj/unreadable.md", "# Secret perm\n")
+        unreadable.chmod(0o000)
+        try:
+            if os.geteuid() != 0:
+                items_u, _, _, _ = collector.collect_all(self.ws, self.target, include_global=False)
+                self.assertTrue(any(it.display_rel_path == "proj/README.md" for it in items_u))
+        finally:
+            unreadable.chmod(0o644)
+
+        # 5) 동일 날짜 + 동일 앞 8자리 세션 ID 충돌 시 두 세션 파일이 서로 덮어쓰지 않음
+        s_a = collector.TrajectoryEvent(
+            session_id="samepref-aaaa-1111", step_index=0, timestamp_iso="2026-12-10 10:00:00",
+            sort_ts=1796864400.0, tool="Claude Code", project="proj", role="user",
+            tool_name="", content="세션 A", source_path="~/.claude/projects/a.jsonl",
+        )
+        s_b = collector.TrajectoryEvent(
+            session_id="samepref-bbbb-2222", step_index=0, timestamp_iso="2026-12-10 10:05:00",
+            sort_ts=1796864700.0, tool="Claude Code", project="proj", role="user",
+            tool_name="", content="세션 B", source_path="~/.claude/projects/b.jsonl",
+        )
+        traj_out = self.root / "traj-collision"
+        collector.write_session_trajectory_archives(
+            traj_out, {"samepref-aaaa-1111": [s_a], "samepref-bbbb-2222": [s_b]}, known_repos={"proj"}
+        )
+        md_files = sorted((traj_out / "trajectories" / "sessions" / "claude").glob("*.md"))
+        self.assertEqual(len(md_files), 2)
+        combined = "\n".join(p.read_text(encoding="utf-8") for p in md_files)
+        self.assertIn("세션 A", combined)
+        self.assertIn("세션 B", combined)
 
 
 if __name__ == "__main__":

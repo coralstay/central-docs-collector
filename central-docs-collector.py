@@ -8,13 +8,14 @@
 # created_date: '2026-11-06'
 # updated_date: '2026-12-11'
 # ---
-# [설계 메모]
-# 기존 배너 정보: File Name = central-docs-collector.py, Author = coralstay, Updated At = 2026-10-29.
-# (title·authors로 옮겼고 updated_date는 새 이력 기준 날짜로 둔다.) 아래는 기존 Description과 가이드 원문이다.
-# Description :
-#   소프트웨어 구현·설계·운영·보안 관점의 모든 결정사항(MD 및 비-MD 설정 파일)과
-#   AI 에이전트(Claude, Antigravity, Gemini)의 지침·스킬·커맨드·훅·프롬프트 기록을
-#   중앙 폴더(~/central-docs)에 평탄(flat)하게 수집하고 통합 인덱스를 생성합니다.
+# [왜] 여러 저장소에 흩어진 설계·의사결정·운영·보안 문서와 4대 AI 도구(Claude, Antigravity, Codex, Cursor)의
+#   전역 규칙·프롬프트·세션 궤적을 단일 중앙 아카이브(~/central-docs)에 통합 보존하기 위해 만든다.
+# [동작] 워크스페이스와 글로벌 AI 경로를 결정적 순서로 스캔해 시크릿·*.bak·외부 노이즈를 제외한 자산을 수집한다.
+#   수집 사본에는 공개용 다계층 정화 필터를 적용하고, 평탄 파일과 L0~L4 트리·인덱스·매니페스트를 원자적으로 동기화한다(동일 시 재기록 생략).
+# [확인] python3 -m unittest, pytest(Hypothesis 활성), source-header lint --strict, ruff check 및
+#   격리 워크스페이스 대상 CLI 2회 연속 실행의 바이트 동일성(멱등성)으로 검증한다.
+# [한계] macOS launchd 관리 옵션(--install-launchd/--uninstall-launchd/--launchd-status)과 알림(--notify)은 darwin 전용이다.
+#   스캔 중 외부 프로세스가 원본 파일을 실시간 수정하는 분산 트랜잭션 격리는 제공하지 않는다.
 #
 # ==============================================================================
 # [1. 사용법 가이드 (CLI USAGE & CUSTOMIZATION GUIDE)]
@@ -172,6 +173,8 @@
 # │ USER_REQUEST_RE              │ re.Pattern[str]         │ Antigravity 로그의 <USER_REQUEST> 본문 정규식  │
 # │ UUID_DIR_RE                  │ re.Pattern[str]         │ 36자 표준 UUID 디렉터리명 식별 정규식          │
 # │ BACKTICK_RUN_RE              │ re.Pattern[str]         │ 마크다운 펜스 충돌 방지용 연속 백틱 탐색 정규식│
+# │ GENERATED_TS_LINE_RE         │ re.Pattern[str]         │ 생성 마크다운의 단일 갱신 일시 헤더 매칭 정규식│
+# │ AUDIT_BASELINE_ROW_RE        │ re.Pattern[str]         │ COVERAGE_AUDIT 단조증가표 기준선 열 정규화 식  │
 # │ PURE_PASTED_PLACEHOLDER_RE   │ re.Pattern[str]         │ 본문 없이 [Pasted text #N +M lines]만 있는 패턴│
 # │ TRIVIAL_CLI_COMMANDS         │ set[str]                │ 프롬프트 추출 시 제외할 단순 CLI 명령어 집합   │
 # │ SYSTEM_INTERRUPT_MARKERS     │ set[str]                │ 사용자 중단([Request interrupted...]) 마커 집합│
@@ -222,6 +225,10 @@
 # │ _normalize_project_label(raw_proj) -> str   │ 절대 경로의 홈 디렉터리(/Users/...)를 ~/ 로 축약          │
 # │ _extract_user_text_from_claude_message()    │ Claude user 이벤트에서 tool_result 제외한 순수 텍스트 추출│
 # │ extract_all_prompt_records() -> list        │ 모든 AI 채널에서 사용자 프롬프트 전수 추출·정제·중복 제거 │
+# │ _merge_prompt_records(...) -> list          │ 라이브·승계 프롬프트 레코드 시간창 중복 제거 및 결정적병합│
+# │ _write_text_atomic_if_changed(...) -> bool  │ 임시파일+os.replace 원자적 텍스트 기록(동일 시 생략)      │
+# │ _copy_file_atomic_if_changed(...) -> bool   │ 임시파일+os.replace 원자적 바이너리 복사(동일 시 생략)    │
+# │ _prune_stale_tree(root_dir, keep) -> None   │ 관리 디렉터리 내 비활성 잔여 파일·심링크·빈 폴더 정리     │
 # │ compute_sha256(path) -> str                 │ 파일 내용의 SHA-256 해시 앞 16자리 계산                   │
 # │ format_size(num_bytes) -> str               │ 바이트 크기를 B / KB / MB 단위 문자열로 변환              │
 # │ _to_file_uri(path_or_str) -> str            │ 공백 등이 포함된 경로를 안전한 CommonMark file:// URI 변환│
@@ -275,6 +282,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import unicodedata
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
@@ -458,6 +466,15 @@ CURSOR_QUERY_RE: re.Pattern[str] = re.compile(r"<user_query>\s*(.*?)\s*</user_qu
 CURSOR_TS_RE: re.Pattern[str] = re.compile(r"<timestamp>\s*(.*?)\s*</timestamp>", re.DOTALL)
 UUID_DIR_RE: re.Pattern[str] = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 BACKTICK_RUN_RE: re.Pattern[str] = re.compile(r"`+")
+GENERATED_TS_LINE_RE: re.Pattern[str] = re.compile(
+    r"^(- \*\*(?:최종 갱신|추출 일시|검증 일시|갱신 일시|최종 스냅샷)\*\*: `)[^`]+(`)$",
+    re.MULTILINE,
+)
+AUDIT_BASELINE_ROW_RE: re.Pattern[str] = re.compile(
+    r"^(\| (?:총 수집 파일|핵심 결정·메모리·규칙·플랜|영구 보존 프롬프트 \(Append-only\)) \| )"
+    r"[^|]+( \| [^|]+ \| )[^|]+( \| [^|]+ \|)$",
+    re.MULTILINE,
+)
 PURE_PASTED_PLACEHOLDER_RE: re.Pattern[str] = re.compile(r"^\[Pasted text #\d+ \+\d+ lines\]$")
 
 # 프롬프트 아카이브에서 제외할 단순 CLI 상태조회/세션제어 명령어
@@ -496,7 +513,7 @@ INTERNAL_MESSAGE_PREFIXES: tuple[str, ...] = (
     "# AGENTS.md instructions for ",
 )
 
-# 1-6b. 공개 대비 법적위험·개인정보·저작권·보안 다계층 정화 필터 설정  # ---- 23
+# 1-6b. 공개 대비 법적위험·개인정보·저작권·보안 다계층 정화 필터 설정  # ---- 2
 REDACTION_CONFIG_PATH: Path = Path.home() / ".config" / "coralstay" / "central-docs-redaction.json"
 
 PUBLIC_BLOCKED_FILENAMES: set[str] = {
@@ -653,7 +670,7 @@ LEGACY_PROJECT_ALIASES: dict[str, str] = {
 
 
 
-# 1-7. L0~L4 프롬프트 · 컨텍스트 계층구조 정의 (Instruction & Context Hierarchy)  # ---- 17
+# 1-7. L0~L4 프롬프트 · 컨텍스트 계층구조 정의 (Instruction & Context Hierarchy)  # ---- 3
 #   - Key  : 계층 코드 ('L0-system-policy' .. 'L4-execution-trace')
 #   - Value: (폴더명, 표시 제목, 우선순위/역할 설명, 핵심 문헌 근거 요약)
 HIERARCHY_LAYER_META: dict[str, tuple[str, str, str, str]] = {
@@ -748,7 +765,7 @@ HIERARCHY_REFERENCES: tuple[tuple[str, str, str, str], ...] = (
 )
 
 
-# Chip Huyen 공식 링크 전수 목록 (저서 · GitHub 동반 저장소 · 블로그 · Ch.5 추천 가이드/보안 도구)  # ---- 21
+# Chip Huyen 공식 링크 전수 목록 (저서 · GitHub 동반 저장소 · 블로그 · Ch.5 추천 가이드/보안 도구)  # ---- 4
 CHIP_HUYEN_REFERENCES: tuple[tuple[str, str, str, str], ...] = (
     (
         "도서 · 공식 허브",
@@ -1052,6 +1069,8 @@ def is_secret_or_blocked(path: Path) -> bool:
     if lower_name.startswith(".env.") and lower_name != ".env.example":
         return True
     norm_parts = {_nfc(p) for p in path.parts}
+    if any(p.lower().endswith(".bak") or ".bak." in p.lower() for p in norm_parts):
+        return True
     if any(tok in norm_parts for tok in PUBLIC_BLOCKED_PATH_TOKENS):
         return True
     if any(p.startswith(("cbfbdc01-", "771eb024-")) for p in norm_parts):
@@ -1061,7 +1080,7 @@ def is_secret_or_blocked(path: Path) -> bool:
     return name.startswith((".DS_Store", "._"))
 
 
-def load_custom_redaction_rules(config_path: Path | None = None) -> list[tuple[str, str, str]]:  # ---- 24
+def load_custom_redaction_rules(config_path: Path | None = None) -> list[tuple[str, str, str]]:  # ---- 5
     """
     역할:
         로컬 비공개 설정 파일(`~/.config/coralstay/central-docs-redaction.json` 또는
@@ -1189,6 +1208,109 @@ def _sanitize_json_value(
     return val
 
 
+def _write_text_atomic_if_changed(
+    path: Path,
+    content: str,
+    ignore_timestamp_line: bool = False,
+) -> bool:
+    """
+    역할:
+        텍스트 파일을 임시 파일 작성 후 `os.replace`로 원자적으로 기록합니다.
+        기존 일반 파일이 이미 있고 본문이 동일하면(`ignore_timestamp_line=True`일 때는 첫 갱신 일시 헤더
+        1줄만 제외하고 동일하면) 디스크 재기록을 생략해 불필요한 mtime/Git diff를 방지합니다.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_file() and not path.is_symlink():
+        try:
+            existing = path.read_text(encoding="utf-8")
+            if existing == content:
+                return False
+            if ignore_timestamp_line and (
+                GENERATED_TS_LINE_RE.sub(r"\1<TS>\2", existing, count=1)
+                == GENERATED_TS_LINE_RE.sub(r"\1<TS>\2", content, count=1)
+            ):
+                return False
+        except OSError:
+            pass
+    tmp_fd, tmp_name = tempfile.mkstemp(prefix=".cdc_tmp_", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink()
+        raise
+    return True
+
+
+def _copy_file_atomic_if_changed(src_path: Path, dst_path: Path) -> bool:
+    """
+    역할:
+        `src_path`의 바이트를 `dst_path`로 원자적 복사합니다.
+        `dst_path`가 이미 일반 파일로 존재하고 바이트 내용이 완전히 동일하면 재기록을 생략합니다.
+    """
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    raw = src_path.read_bytes()
+    if dst_path.is_file() and not dst_path.is_symlink():
+        try:
+            if dst_path.read_bytes() == raw:
+                return False
+        except OSError:
+            pass
+    tmp_fd, tmp_name = tempfile.mkstemp(prefix=".cdc_tmp_", suffix=".tmp", dir=str(dst_path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(tmp_fd, "wb") as f:
+            f.write(raw)
+        os.chmod(tmp_path, 0o644)
+        with contextlib.suppress(OSError):
+            st = src_path.stat()
+            os.utime(tmp_path, (st.st_atime, st.st_mtime))
+        os.replace(tmp_path, dst_path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink()
+        raise
+    return True
+
+
+def _prune_stale_tree(root_dir: Path, keep_files: set[Path]) -> None:
+    """
+    역할:
+        관리 디렉터리(`by-repo`, `prompt-hierarchy`, `prompts`, `trajectories`) 내부에서
+        이번 실행의 활성 산출물(`keep_files`)에 속하지 않는 잔여 파일·심볼릭 링크·빈 디렉터리를 정리합니다.
+    """
+    if not root_dir.is_dir() or root_dir.is_symlink():
+        return
+    keep_rel_nfc: set[str] = set()
+    for kp in keep_files:
+        with contextlib.suppress(ValueError):
+            keep_rel_nfc.add(_nfc(kp.relative_to(root_dir).as_posix()))
+
+    for dirpath, dirnames, filenames in os.walk(root_dir, topdown=False):
+        dp = Path(dirpath)
+        for fname in filenames:
+            fp = dp / fname
+            try:
+                rel_key = _nfc(fp.relative_to(root_dir).as_posix())
+            except ValueError:
+                continue
+            if rel_key not in keep_rel_nfc:
+                with contextlib.suppress(OSError):
+                    fp.unlink()
+        for dname in dirnames:
+            sub = dp / dname
+            if sub.is_symlink():
+                with contextlib.suppress(OSError):
+                    sub.unlink()
+            else:
+                with contextlib.suppress(OSError):
+                    sub.rmdir()
+
+
 def sanitize_collected_file(
     src_path: Path,
     dst_path: Path,
@@ -1202,14 +1324,14 @@ def sanitize_collected_file(
         파일 형식(`.jsonl`, `.json`, 일반 텍스트/마크다운)에 맞춰 다계층 정화 필터를 적용합니다.
     """
     if is_self_script:
-        shutil.copy2(src_path, dst_path)
+        _copy_file_atomic_if_changed(src_path, dst_path)
         return
 
     ext = src_path.suffix.lower()
     try:
         raw_text = src_path.read_text(encoding="utf-8")
     except UnicodeDecodeError:
-        shutil.copy2(src_path, dst_path)
+        _copy_file_atomic_if_changed(src_path, dst_path)
         return
 
     if ext == ".jsonl":
@@ -1224,21 +1346,24 @@ def sanitize_collected_file(
                 out_lines.append(json.dumps(cleaned_obj, ensure_ascii=False))
             except json.JSONDecodeError:
                 out_lines.append(sanitize_public_text(stripped, custom_rules=custom_rules, stats=stats))
-        dst_path.write_text("\n".join(out_lines) + ("\n" if out_lines else ""), encoding="utf-8")
+        _write_text_atomic_if_changed(dst_path, "\n".join(out_lines) + ("\n" if out_lines else ""))
         return
 
     if ext == ".json":
         try:
             parsed_json = json.loads(raw_text)
             cleaned_json = _sanitize_json_value(parsed_json, custom_rules, stats)
-            dst_path.write_text(json.dumps(cleaned_json, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            _write_text_atomic_if_changed(dst_path, json.dumps(cleaned_json, ensure_ascii=False, indent=2) + "\n")
             return
         except json.JSONDecodeError:
             pass
 
     cleaned_text = sanitize_public_text(raw_text, custom_rules=custom_rules, stats=stats)
-    dst_path.write_text(cleaned_text, encoding="utf-8")
-    shutil.copystat(src_path, dst_path)
+    wrote = _write_text_atomic_if_changed(dst_path, cleaned_text)
+    if wrote:
+        with contextlib.suppress(OSError):
+            st = src_path.stat()
+            os.utime(dst_path, (st.st_atime, st.st_mtime))
 
 
 def should_skip_path(path: Path, root: Path) -> bool:
@@ -1309,7 +1434,8 @@ def build_flat_filename(
     반환값:
         str: 평탄화된 안전한 파일명 문자열 (240B 초과 시 `~{8자리해시}{확장자}` 자동 부여)
     """
-    clean_rel = _nfc(display_rel_path).removeprefix("~/").lstrip("/")
+    clean_rel = _nfc(display_rel_path).replace("\x00", "").replace("\r", "_").replace("\n", "_")
+    clean_rel = clean_rel.removeprefix("~/").lstrip("/")
     clean_rel = clean_rel.replace(".claude/", "claude/").replace(".gemini/", "gemini/")
     clean_rel = _mask_home_username(clean_rel, for_uri=False)
     if origin_scope.startswith("global-") and not display_rel_path.startswith("~/"):
@@ -1328,15 +1454,20 @@ def build_flat_filename(
         else:
             normalized_parts.append(raw_part.replace(" ", "_"))
 
-    candidate = f"{category}__{'__'.join(normalized_parts)}"
+    safe_cat = _nfc(category).replace("/", "_").replace("\x00", "").replace("\r", "_").replace("\n", "_")
+    candidate = f"{safe_cat}__{'__'.join(normalized_parts)}"
     if len(candidate.encode("utf-8")) <= max_bytes:
         return candidate
 
     ext = Path(candidate).suffix
     stem = candidate[: len(candidate) - len(ext)] if ext else candidate
-    short_hash = hashlib.sha1(f"{origin_scope}:{_nfc(display_rel_path)}".encode()).hexdigest()[:8]  # ---- 2
-    suffix = f"~{short_hash}{ext}"
-    target_stem_bytes = max_bytes - len(suffix.encode("utf-8"))
+    short_hash = hashlib.sha1(f"{origin_scope}:{_nfc(display_rel_path)}".encode()).hexdigest()[:8]  # ---- 6
+    max_ext_bytes = max(0, max_bytes - len(f"~{short_hash}".encode()) - 16)
+    safe_ext = ext if len(ext.encode("utf-8")) <= max_ext_bytes else ""
+    suffix = f"~{short_hash}{safe_ext}"
+    if len(suffix.encode("utf-8")) > max_bytes:
+        suffix = suffix.encode("utf-8")[:max_bytes].decode("utf-8", errors="ignore")
+    target_stem_bytes = max(0, max_bytes - len(suffix.encode("utf-8")))
 
     safe_stem = stem.encode("utf-8")[:target_stem_bytes].decode("utf-8", errors="ignore").rstrip("_- ")
     return f"{safe_stem}{suffix}"
@@ -1375,7 +1506,7 @@ def classify_workspace_file(
     lower_name = name.lower()
     ext = path.suffix.lower()
 
-    if any(p in EXTERNAL_NOISE_DIRS for p in parts):  # ---- 3
+    if any(p in EXTERNAL_NOISE_DIRS for p in parts):  # ---- 7
         return None
     if "worktrees" in parts or any(p.endswith("-wt") for p in parts):
         return None
@@ -1383,7 +1514,11 @@ def classify_workspace_file(
         return None
 
     # 0. 수집기 스크립트 자신 및 테스트 코드 보존
-    if path.resolve() == Path(__file__).resolve() or name == "test_central_docs_collector.py":
+    try:
+        is_self = path.resolve() == Path(__file__).resolve()
+    except (OSError, RuntimeError):
+        return None
+    if is_self or name == "test_central_docs_collector.py":
         return ("ops-sec", "collector-script")
 
     # 1. 프롬프트 명세 문서
@@ -1529,27 +1664,33 @@ def scan_workspace(workspace_root: Path, include_tasks: bool = True) -> list[tup
 
     roots_to_scan: list[tuple[Path, str | None]] = [(workspace_root, None)]
     if workspace_root.resolve() == DEFAULT_WORKSPACE_DIR.resolve():
-        sibling_ws = workspace_root.parent / "github-gardenning"  # ---- 4
+        sibling_ws = workspace_root.parent / "github-gardenning"  # ---- 8
         if sibling_ws.is_dir():
             roots_to_scan.append((sibling_ws, "github-gardenning"))
 
     for scan_root, prefix_override in roots_to_scan:
+        scan_root_res = scan_root.resolve()
         for root_dir, dirnames, filenames in os.walk(scan_root):
             root_path = Path(root_dir)
-            dirnames[:] = [  # ---- 5
-                d for d in dirnames
-                if d not in EXCLUDED_DIR_NAMES
-                and d not in EXTERNAL_NOISE_DIRS
-                and d != "worktrees"
-                and not d.endswith("-wt")
-                and not d.startswith("cmake-build-")
-            ]
+            dirnames[:] = sorted(  # ---- 9
+                [
+                    d for d in dirnames
+                    if d not in EXCLUDED_DIR_NAMES
+                    and d not in EXTERNAL_NOISE_DIRS
+                    and d != "worktrees"
+                    and not d.endswith("-wt")
+                    and not d.startswith("cmake-build-")
+                    and not d.lower().endswith(".bak")
+                    and ".bak." not in d.lower()
+                ],
+                key=lambda s: (_nfc(s), s),
+            )
 
-            for fname in filenames:
+            for fname in sorted(filenames, key=lambda s: (_nfc(s), s)):
                 fpath = root_path / fname
                 if fpath.is_symlink():
                     try:
-                        if fpath.resolve().is_relative_to(scan_root.resolve()):
+                        if not fpath.exists() or fpath.resolve().is_relative_to(scan_root_res):
                             continue
                     except (OSError, RuntimeError, ValueError):
                         continue
@@ -1603,51 +1744,54 @@ def _scan_claude_global() -> list[tuple[Path, str, str, str, str, str]]:
     # 2) 일별 스탠드업 로그 (~/.claude/hooks-logs/standup/*.md) 및 파이프라인 로그
     standup_dir = CLAUDE_HOME / "hooks-logs" / "standup"
     if standup_dir.is_dir():
-        for p in sorted(standup_dir.glob("*.md")):
-            if p.is_file():
+        for p in sorted(standup_dir.glob("*.md"), key=lambda x: (_nfc(str(x)), str(x))):
+            if p.is_file() and not is_secret_or_blocked(p):
                 results.append((p, "prompt", "daily-standup-log", "global-claude", "global-claude", f"~/.claude/hooks-logs/standup/{p.name}"))
 
     pipeline_dir = CLAUDE_HOME / "hooks-logs" / "pipeline"
     if pipeline_dir.is_dir():
-        for p in sorted(pipeline_dir.glob("*.json")):
+        for p in sorted(pipeline_dir.glob("*.json"), key=lambda x: (_nfc(str(x)), str(x))):
             if p.is_file() and not is_secret_or_blocked(p):
                 results.append((p, "ops-sec", "hook-pipeline-log", "global-claude", "global-claude", f"~/.claude/hooks-logs/pipeline/{p.name}"))
 
     # 3) 플랜 문서 (~/.claude/plans/*.md)
     plans_dir = CLAUDE_HOME / "plans"
     if plans_dir.is_dir():
-        for p in sorted(plans_dir.glob("*.md")):
+        for p in sorted(plans_dir.glob("*.md"), key=lambda x: (_nfc(str(x)), str(x))):
             if p.is_file() and not is_secret_or_blocked(p):
                 results.append((p, "agent", "claude-plan", "global-claude", "global-claude", f"~/.claude/plans/{p.name}"))
 
     # 3-b) 프로젝트별 Claude 메모리·피드백·결정 문서 (~/.claude/projects/*/memory/*.md)
     projects_dir = CLAUDE_HOME / "projects"
     if projects_dir.is_dir():
-        for p in sorted(projects_dir.glob("*/memory/*.md")):
-            if p.is_file() and not is_secret_or_blocked(p) and p.stat().st_size > 0:
-                rel = _nfc(p.relative_to(CLAUDE_HOME).as_posix())
-                cat = "decision" if "decision" in p.name.lower() else "agent"
-                results.append((p, cat, "claude-project-memory", "global-claude", "global-claude", f"~/.claude/{rel}"))
+        for p in sorted(projects_dir.glob("*/memory/*.md"), key=lambda x: (_nfc(str(x)), str(x))):
+            with contextlib.suppress(OSError):
+                if p.is_file() and not is_secret_or_blocked(p) and p.stat().st_size > 0:
+                    rel = _nfc(p.relative_to(CLAUDE_HOME).as_posix())
+                    cat = "decision" if "decision" in p.name.lower() else "agent"
+                    results.append((p, cat, "claude-project-memory", "global-claude", "global-claude", f"~/.claude/{rel}"))
 
     # 3-c) Context Hub 레퍼런스 문서 (~/.claude/chub-content/**/*.md)
     chub_dir = CLAUDE_HOME / "chub-content"
     if chub_dir.is_dir():
-        for p in sorted(chub_dir.rglob("*.md")):
-            if p.is_file() and not is_secret_or_blocked(p) and p.stat().st_size > 0:
-                rel = _nfc(p.relative_to(CLAUDE_HOME).as_posix())
-                results.append((p, "agent", "claude-chub-doc", "global-claude", "global-claude", f"~/.claude/{rel}"))
+        for p in sorted(chub_dir.rglob("*.md"), key=lambda x: (_nfc(str(x)), str(x))):
+            with contextlib.suppress(OSError):
+                if p.is_file() and not is_secret_or_blocked(p) and p.stat().st_size > 0:
+                    rel = _nfc(p.relative_to(CLAUDE_HOME).as_posix())
+                    results.append((p, "agent", "claude-chub-doc", "global-claude", "global-claude", f"~/.claude/{rel}"))
 
     # 4) 과거 아카이브된 프로젝트별 CLAUDE.md (~/.claude/central-docs/project-*.md)
     legacy_dir = CLAUDE_HOME / "central-docs"
     if legacy_dir.is_dir():
-        for p in sorted(legacy_dir.glob("project-*.md")):
-            if p.is_file() and not is_secret_or_blocked(p) and p.stat().st_size > 0:
-                results.append((p, "agent", "legacy-project-claude-doc", "global-claude", "global-claude", f"~/.claude/central-docs/{p.name}"))
+        for p in sorted(legacy_dir.glob("project-*.md"), key=lambda x: (_nfc(str(x)), str(x))):
+            with contextlib.suppress(OSError):
+                if p.is_file() and not is_secret_or_blocked(p) and p.stat().st_size > 0:
+                    results.append((p, "agent", "legacy-project-claude-doc", "global-claude", "global-claude", f"~/.claude/central-docs/{p.name}"))
 
     # 5) 글로벌 스킬 (~/.claude/skills/**)
     skills_dir = CLAUDE_HOME / "skills"
     if skills_dir.is_dir():
-        for p in sorted(skills_dir.rglob("*")):
+        for p in sorted(skills_dir.rglob("*"), key=lambda x: (_nfc(str(x)), str(x))):
             if not p.is_file() or is_secret_or_blocked(p) or should_skip_path(p, skills_dir):
                 continue
             rel_parts = p.relative_to(skills_dir).parts
@@ -1660,7 +1804,7 @@ def _scan_claude_global() -> list[tuple[Path, str, str, str, str, str]]:
     # 6) 글로벌 훅 (~/.claude/hooks/**)
     hooks_dir = CLAUDE_HOME / "hooks"
     if hooks_dir.is_dir():
-        for p in sorted(hooks_dir.rglob("*")):
+        for p in sorted(hooks_dir.rglob("*"), key=lambda x: (_nfc(str(x)), str(x))):
             if not p.is_file() or is_secret_or_blocked(p) or should_skip_path(p, hooks_dir):
                 continue
             if p.name.startswith("test_"):
@@ -1688,16 +1832,18 @@ def _scan_antigravity_global() -> list[tuple[Path, str, str, str, str, str]]:
 
     cfg_dir = GEMINI_HOME / "config"
     if cfg_dir.is_dir():
-        for p in sorted(cfg_dir.glob("*.json")):
-            if p.is_file() and not is_secret_or_blocked(p) and p.stat().st_size > 0:
-                rel = _nfc(p.relative_to(GEMINI_HOME).as_posix())
-                results.append((p, "agent", "antigravity-config", "global-antigravity", "global-antigravity", f"~/.gemini/{rel}"))
+        for p in sorted(cfg_dir.glob("*.json"), key=lambda x: (_nfc(str(x)), str(x))):
+            with contextlib.suppress(OSError):
+                if p.is_file() and not is_secret_or_blocked(p) and p.stat().st_size > 0:
+                    rel = _nfc(p.relative_to(GEMINI_HOME).as_posix())
+                    results.append((p, "agent", "antigravity-config", "global-antigravity", "global-antigravity", f"~/.gemini/{rel}"))
         rules_dir = cfg_dir / "rules"
         if rules_dir.is_dir():
-            for p in sorted(rules_dir.rglob("*")):
-                if p.is_file() and not is_secret_or_blocked(p) and p.suffix.lower() in ALLOWED_SKILL_HOOK_EXTS and p.stat().st_size > 0:
-                    rel = _nfc(p.relative_to(GEMINI_HOME).as_posix())
-                    results.append((p, "agent", "antigravity-global-rule", "global-antigravity", "global-antigravity", f"~/.gemini/{rel}"))
+            for p in sorted(rules_dir.rglob("*"), key=lambda x: (_nfc(str(x)), str(x))):
+                with contextlib.suppress(OSError):
+                    if p.is_file() and not is_secret_or_blocked(p) and p.suffix.lower() in ALLOWED_SKILL_HOOK_EXTS and p.stat().st_size > 0:
+                        rel = _nfc(p.relative_to(GEMINI_HOME).as_posix())
+                        results.append((p, "agent", "antigravity-global-rule", "global-antigravity", "global-antigravity", f"~/.gemini/{rel}"))
 
     for agy_name in ("antigravity", "antigravity-cli"):
         agy_dir = GEMINI_HOME / agy_name
@@ -1708,7 +1854,7 @@ def _scan_antigravity_global() -> list[tuple[Path, str, str, str, str, str]]:
 
         # 히스토리 및 설정 파일
         hist_p = agy_dir / "history.jsonl"
-        if hist_p.is_file():
+        if hist_p.is_file() and not is_secret_or_blocked(hist_p):
             results.append((hist_p, "prompt", "antigravity-prompt-history", proj_label, "global-antigravity", f"~/.gemini/{agy_name}/history.jsonl"))
 
         settings_p = agy_dir / "settings.json"
@@ -1718,13 +1864,21 @@ def _scan_antigravity_global() -> list[tuple[Path, str, str, str, str, str]]:
         # 브레인 아티팩트 (brain/<conv-id>/*.md 및 brain/<conv-id>/scratch/*.md)
         brain_dir = agy_dir / "brain"
         if brain_dir.is_dir():
-            for conv_dir in sorted(brain_dir.iterdir()):
+            try:
+                conv_dirs = sorted(brain_dir.iterdir(), key=lambda x: (_nfc(str(x)), str(x)))
+            except OSError:
+                conv_dirs = []
+            for conv_dir in conv_dirs:
                 if not conv_dir.is_dir() or conv_dir.name.startswith("."):
                     continue
-                candidate_files = sorted(conv_dir.iterdir())
+                try:
+                    candidate_files = sorted(conv_dir.iterdir(), key=lambda x: (_nfc(str(x)), str(x)))
+                except OSError:
+                    continue
                 scratch_dir = conv_dir / "scratch"
                 if scratch_dir.is_dir():
-                    candidate_files.extend(sorted(scratch_dir.rglob("*")))
+                    with contextlib.suppress(OSError):
+                        candidate_files.extend(sorted(scratch_dir.rglob("*"), key=lambda x: (_nfc(str(x)), str(x))))
                 for p in candidate_files:
                     if not p.is_file() or is_secret_or_blocked(p) or p.suffix.lower() not in {".md", ".json"}:
                         continue
@@ -1740,7 +1894,7 @@ def _scan_antigravity_global() -> list[tuple[Path, str, str, str, str, str]]:
         # 커스텀 스킬
         custom_skills_dir = agy_dir / "skills"
         if custom_skills_dir.is_dir():
-            for p in sorted(custom_skills_dir.rglob("*")):
+            for p in sorted(custom_skills_dir.rglob("*"), key=lambda x: (_nfc(str(x)), str(x))):
                 if p.is_file() and not is_secret_or_blocked(p) and p.suffix.lower() in ALLOWED_SKILL_HOOK_EXTS:
                     rel = _nfc(p.relative_to(GEMINI_HOME).as_posix())
                     results.append((p, "skill", "antigravity-skill", proj_label, "global-antigravity", f"~/.gemini/{rel}"))
@@ -1760,17 +1914,19 @@ def _scan_codex_global() -> list[tuple[Path, str, str, str, str, str]]:
         return results
 
     sess_idx = CODEX_HOME / "session_index.jsonl"
-    if sess_idx.is_file() and not is_secret_or_blocked(sess_idx) and sess_idx.stat().st_size > 0:
-        results.append((sess_idx, "prompt", "codex-session-index", "global-codex", "global-codex", "~/.codex/session_index.jsonl"))
+    with contextlib.suppress(OSError):
+        if sess_idx.is_file() and not is_secret_or_blocked(sess_idx) and sess_idx.stat().st_size > 0:
+            results.append((sess_idx, "prompt", "codex-session-index", "global-codex", "global-codex", "~/.codex/session_index.jsonl"))
 
     skills_dir = CODEX_HOME / "skills"
     if skills_dir.is_dir():
-        for p in sorted(skills_dir.rglob("*")):
+        for p in sorted(skills_dir.rglob("*"), key=lambda x: (_nfc(str(x)), str(x))):
             if not p.is_file() or is_secret_or_blocked(p) or should_skip_path(p, skills_dir):
                 continue
-            if p.suffix.lower() in ALLOWED_SKILL_HOOK_EXTS and p.stat().st_size > 0:
-                rel = _nfc(p.relative_to(CODEX_HOME).as_posix())
-                results.append((p, "skill", "global-codex-skill", "global-codex", "global-codex", f"~/.codex/{rel}"))
+            with contextlib.suppress(OSError):
+                if p.suffix.lower() in ALLOWED_SKILL_HOOK_EXTS and p.stat().st_size > 0:
+                    rel = _nfc(p.relative_to(CODEX_HOME).as_posix())
+                    results.append((p, "skill", "global-codex-skill", "global-codex", "global-codex", f"~/.codex/{rel}"))
 
     return results
 
@@ -1789,27 +1945,30 @@ def _scan_cursor_global() -> list[tuple[Path, str, str, str, str, str]]:
 
     agents_dir = CURSOR_HOME / "agents"
     if agents_dir.is_dir():
-        for p in sorted(agents_dir.rglob("*")):
-            if p.is_file() and not is_secret_or_blocked(p) and p.suffix.lower() in ALLOWED_SKILL_HOOK_EXTS and p.stat().st_size > 0:
-                rel = _nfc(p.relative_to(CURSOR_HOME).as_posix())
-                results.append((p, "agent", "global-cursor-agent", "global-cursor", "global-cursor", f"~/.cursor/{rel}"))
+        for p in sorted(agents_dir.rglob("*"), key=lambda x: (_nfc(str(x)), str(x))):
+            with contextlib.suppress(OSError):
+                if p.is_file() and not is_secret_or_blocked(p) and p.suffix.lower() in ALLOWED_SKILL_HOOK_EXTS and p.stat().st_size > 0:
+                    rel = _nfc(p.relative_to(CURSOR_HOME).as_posix())
+                    results.append((p, "agent", "global-cursor-agent", "global-cursor", "global-cursor", f"~/.cursor/{rel}"))
 
     skills_dir = CURSOR_HOME / "skills-cursor"
     if skills_dir.is_dir():
-        for p in sorted(skills_dir.glob("*/SKILL.md")):
-            if p.is_file() and not is_secret_or_blocked(p) and p.stat().st_size > 0:
-                rel = _nfc(p.relative_to(CURSOR_HOME).as_posix())
-                results.append((p, "skill", "global-cursor-skill", "global-cursor", "global-cursor", f"~/.cursor/{rel}"))
+        for p in sorted(skills_dir.glob("*/SKILL.md"), key=lambda x: (_nfc(str(x)), str(x))):
+            with contextlib.suppress(OSError):
+                if p.is_file() and not is_secret_or_blocked(p) and p.stat().st_size > 0:
+                    rel = _nfc(p.relative_to(CURSOR_HOME).as_posix())
+                    results.append((p, "skill", "global-cursor-skill", "global-cursor", "global-cursor", f"~/.cursor/{rel}"))
 
     projects_dir = CURSOR_HOME / "projects"
     if projects_dir.is_dir():
-        for rules_dir in sorted(projects_dir.glob("*/rules")):
+        for rules_dir in sorted(projects_dir.glob("*/rules"), key=lambda x: (_nfc(str(x)), str(x))):
             if not rules_dir.is_dir():
                 continue
-            for p in sorted(rules_dir.rglob("*")):
-                if p.is_file() and not is_secret_or_blocked(p) and p.suffix.lower() in ALLOWED_SKILL_HOOK_EXTS and p.stat().st_size > 0:
-                    rel = _nfc(p.relative_to(CURSOR_HOME).as_posix())
-                    results.append((p, "agent", "cursor-project-rule", "global-cursor", "global-cursor", f"~/.cursor/{rel}"))
+            for p in sorted(rules_dir.rglob("*"), key=lambda x: (_nfc(str(x)), str(x))):
+                with contextlib.suppress(OSError):
+                    if p.is_file() and not is_secret_or_blocked(p) and p.suffix.lower() in ALLOWED_SKILL_HOOK_EXTS and p.stat().st_size > 0:
+                        rel = _nfc(p.relative_to(CURSOR_HOME).as_posix())
+                        results.append((p, "agent", "cursor-project-rule", "global-cursor", "global-cursor", f"~/.cursor/{rel}"))
 
     return results
 
@@ -1954,7 +2113,7 @@ def _normalize_cursor_project_slug(slug: str) -> str:
 
 
 
-def load_existing_prompt_records(dataset_path: Path) -> list[PromptRecord]:  # ---- 18
+def load_existing_prompt_records(dataset_path: Path) -> list[PromptRecord]:  # ---- 10
     """
     역할:
         이전 수집에서 생성된 `prompt__EXTRACTED__ALL_PROMPTS_DATASET.jsonl`을 미리 읽어옵니다.
@@ -1990,6 +2149,85 @@ def load_existing_prompt_records(dataset_path: Path) -> list[PromptRecord]:  # -
     except OSError:
         return []
     return records
+
+
+def _merge_prompt_records(
+    primary_records: list[PromptRecord],
+    secondary_records: list[PromptRecord] | None = None,
+) -> list[PromptRecord]:
+    """
+    역할:
+        라이브 추출 프롬프트(`primary_records`)와 직전 아카이브 승계 프롬프트(`secondary_records`)를
+        동일한 시간창 중복 제거 규칙(동일 채널 1초, 타 채널 300초, `[Pasted text #]` 120초)으로
+        병합하고 결정적 키 순으로 정렬합니다.
+    """
+    merged: list[PromptRecord] = []
+    seen_entries: dict[tuple[str, str], list[tuple[float, str]]] = {}
+    session_timestamps: dict[tuple[str, str], list[float]] = {}
+
+    def _add(rec: PromptRecord) -> None:
+        cleaned = _nfc(rec.prompt_text.strip())
+        if not cleaned or cleaned.startswith(INTERNAL_MESSAGE_PREFIXES):
+            return
+        if cleaned in SYSTEM_INTERRUPT_MARKERS:
+            return
+        if cleaned.lower() in TRIVIAL_CLI_COMMANDS:
+            return
+        if PURE_PASTED_PLACEHOLDER_RE.match(cleaned):
+            return
+        if rec.project.startswith(("/private/tmp/", "/tmp/")):
+            return
+
+        sid = rec.session_id or "-"
+        norm_text = " ".join(cleaned.split())
+        if rec.channel == "history.jsonl" and "[Pasted text #" in cleaned and sid != "-":
+            existing_ts_list = session_timestamps.get((rec.tool, sid), [])
+            if any(abs(rec.sort_ts - ets) <= 120 for ets in existing_ts_list):
+                return
+
+        text_key = (rec.tool, norm_text)
+        prev_list = seen_entries.setdefault(text_key, [])
+        for prev_ts, prev_channel in prev_list:
+            if prev_channel == rec.channel and abs(rec.sort_ts - prev_ts) <= 1.0:
+                return
+            if prev_channel != rec.channel and abs(rec.sort_ts - prev_ts) <= 300.0:
+                return
+        prev_list.append((rec.sort_ts, rec.channel))
+
+        if sid != "-":
+            session_timestamps.setdefault((rec.tool, sid), []).append(rec.sort_ts)
+
+        merged.append(
+            PromptRecord(
+                timestamp_iso=rec.timestamp_iso,
+                sort_ts=rec.sort_ts,
+                tool=rec.tool,
+                channel=rec.channel,
+                project=rec.project,
+                session_id=sid,
+                source_path=rec.source_path,
+                prompt_text=cleaned,
+            )
+        )
+
+    for rec in primary_records:
+        _add(rec)
+    if secondary_records:
+        for rec in secondary_records:
+            _add(rec)
+
+    merged.sort(
+        key=lambda r: (
+            r.sort_ts,
+            r.tool,
+            r.session_id,
+            r.channel,
+            r.project,
+            r.source_path,
+            r.prompt_text,
+        )
+    )
+    return merged
 
 
 def extract_all_prompt_records(existing_records: list[PromptRecord] | None = None) -> list[PromptRecord]:
@@ -2036,7 +2274,7 @@ def extract_all_prompt_records(existing_records: list[PromptRecord] | None = Non
         sid = session_id or "-"
         norm_text = " ".join(cleaned.split())
 
-        if channel == "history.jsonl" and "[Pasted text #" in cleaned and sid != "-":  # ---- 6
+        if channel == "history.jsonl" and "[Pasted text #" in cleaned and sid != "-":  # ---- 11
             existing_ts_list = session_timestamps.get((tool, sid), [])
             if any(abs(sort_ts - ets) <= 120 for ets in existing_ts_list):
                 return
@@ -2044,7 +2282,7 @@ def extract_all_prompt_records(existing_records: list[PromptRecord] | None = Non
         text_key = (tool, norm_text)
         prev_list = seen_entries.setdefault(text_key, [])
         for prev_ts, prev_channel in prev_list:
-            if prev_channel == channel and abs(sort_ts - prev_ts) <= 1.0:  # ---- 7
+            if prev_channel == channel and abs(sort_ts - prev_ts) <= 1.0:  # ---- 12
                 return
             if prev_channel != channel and abs(sort_ts - prev_ts) <= 300.0:
                 return
@@ -2068,77 +2306,84 @@ def extract_all_prompt_records(existing_records: list[PromptRecord] | None = Non
 
     # 1) Claude 프로젝트별 세션 트랜스크립트 (~/.claude/projects/**/*.jsonl 및 transcript_backups) — 전문 우선 확보 (서브에이전트 제외)
     claude_transcript_files: list[Path] = []
-    claude_projects_dir = CLAUDE_HOME / "projects"  # ---- 8
+    claude_projects_dir = CLAUDE_HOME / "projects"  # ---- 13
     if claude_projects_dir.is_dir():
-        claude_transcript_files.extend(sorted(claude_projects_dir.rglob("*.jsonl")))
+        claude_transcript_files.extend(sorted(claude_projects_dir.rglob("*.jsonl"), key=lambda x: (_nfc(str(x)), str(x))))
     transcript_backups_dir = CLAUDE_HOME / "hooks-logs" / "transcript_backups"
     if transcript_backups_dir.is_dir():
-        claude_transcript_files.extend(sorted(transcript_backups_dir.glob("*.jsonl")))
+        claude_transcript_files.extend(sorted(transcript_backups_dir.glob("*.jsonl"), key=lambda x: (_nfc(str(x)), str(x))))
 
     for jf in claude_transcript_files:
-        if not jf.is_file() or "subagents" in jf.parts or jf.name.startswith("agent-"):
+        if not jf.is_file() or "subagents" in jf.parts or jf.name.startswith("agent-") or is_secret_or_blocked(jf):
             continue
-        mtime = jf.stat().st_mtime
-        last_cwd = "global-claude"
-        with jf.open("r", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                with contextlib.suppress(json.JSONDecodeError, ValueError, TypeError, AttributeError):
-                    obj = json.loads(line)
-                    if obj.get("cwd"):
-                        last_cwd = str(obj["cwd"])
-                    if obj.get("type") != "user" or obj.get("isMeta"):
-                        continue
-                    text = _extract_user_text_from_claude_message(obj.get("message"))
-                    if not text:
-                        continue
-                    ts_iso, sort_ts = _parse_timestamp(obj.get("timestamp"), mtime)
-                    add_record(
-                        ts_iso, sort_ts, "Claude Code", "project-transcript",
-                        last_cwd,
-                        str(obj.get("sessionId") or jf.stem),
-                        str(jf),
-                        text,
-                    )
+        try:
+            mtime = jf.stat().st_mtime
+            last_cwd = "global-claude"
+            with jf.open("r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    with contextlib.suppress(json.JSONDecodeError, ValueError, TypeError, AttributeError):
+                        obj = json.loads(line)
+                        if obj.get("cwd"):
+                            last_cwd = str(obj["cwd"])
+                        if obj.get("type") != "user" or obj.get("isMeta"):
+                            continue
+                        text = _extract_user_text_from_claude_message(obj.get("message"))
+                        if not text:
+                            continue
+                        ts_iso, sort_ts = _parse_timestamp(obj.get("timestamp"), mtime)
+                        add_record(
+                            ts_iso, sort_ts, "Claude Code", "project-transcript",
+                            last_cwd,
+                            str(obj.get("sessionId") or jf.stem),
+                            str(jf),
+                            text,
+                        )
+        except OSError:
+            continue
 
     # 2) Claude 훅 세션 로그 (~/.claude/hooks-logs/sessions/*.jsonl)
     hook_sessions_dir = CLAUDE_HOME / "hooks-logs" / "sessions"
     if hook_sessions_dir.is_dir():
-        for hf in sorted(hook_sessions_dir.glob("*.jsonl")):
-            if not hf.is_file():
+        for hf in sorted(hook_sessions_dir.glob("*.jsonl"), key=lambda x: (_nfc(str(x)), str(x))):
+            if not hf.is_file() or is_secret_or_blocked(hf):
                 continue
-            mtime = hf.stat().st_mtime
-            session_cwd = "global-claude"
-            with hf.open("r", encoding="utf-8", errors="replace") as f:
-                for line in f:
-                    with contextlib.suppress(json.JSONDecodeError, ValueError, TypeError, AttributeError):
-                        obj = json.loads(line)
-                        if obj.get("event") == "session_start" and obj.get("cwd"):
-                            session_cwd = str(obj["cwd"])
-                        elif obj.get("event") == "prompt":
-                            if obj.get("cwd"):
+            try:
+                mtime = hf.stat().st_mtime
+                session_cwd = "global-claude"
+                with hf.open("r", encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        with contextlib.suppress(json.JSONDecodeError, ValueError, TypeError, AttributeError):
+                            obj = json.loads(line)
+                            if obj.get("event") == "session_start" and obj.get("cwd"):
                                 session_cwd = str(obj["cwd"])
-                            ts_iso, sort_ts = _parse_timestamp(obj.get("timestamp"), mtime)
-                            add_record(
-                                ts_iso, sort_ts, "Claude Code", "hook-session",
-                                session_cwd, hf.stem, str(hf), str(obj.get("prompt") or ""),
-                            )
+                            elif obj.get("event") == "prompt":
+                                if obj.get("cwd"):
+                                    session_cwd = str(obj["cwd"])
+                                ts_iso, sort_ts = _parse_timestamp(obj.get("timestamp"), mtime)
+                                add_record(
+                                    ts_iso, sort_ts, "Claude Code", "hook-session",
+                                    session_cwd, hf.stem, str(hf), str(obj.get("prompt") or ""),
+                                )
+            except OSError:
+                continue
 
     # 3) Claude 전역 history.jsonl (트랜스크립트에 없는 세션 보완)
     claude_hist = CLAUDE_HOME / "history.jsonl"
-    if claude_hist.is_file():
-        mtime = claude_hist.stat().st_mtime
-        with claude_hist.open("r", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                with contextlib.suppress(json.JSONDecodeError, ValueError, TypeError, AttributeError):
-                    obj = json.loads(line)
-                    ts_iso, sort_ts = _parse_timestamp(obj.get("timestamp"), mtime)
-                    add_record(
-                        ts_iso, sort_ts, "Claude Code", "history.jsonl",
-                        str(obj.get("project") or "global-claude"),
-                        str(obj.get("sessionId") or "-"),
-                        str(claude_hist),
-                        str(obj.get("display") or ""),
-                    )
+    if claude_hist.is_file() and not is_secret_or_blocked(claude_hist):
+        with contextlib.suppress(OSError):
+            mtime = claude_hist.stat().st_mtime
+            with claude_hist.open("r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    with contextlib.suppress(json.JSONDecodeError, ValueError, TypeError, AttributeError):
+                        obj = json.loads(line)
+                        ts_iso, sort_ts = _parse_timestamp(obj.get("timestamp"), mtime)
+                        add_record(
+                            ts_iso, sort_ts, "Claude Code", "history.jsonl",
+                            str(obj.get("project") or "global-claude"),
+                            str(obj.get("sessionId") or "-"),
+                            str(claude_hist),
+                            str(obj.get("display") or ""),
+                        )
 
     # 4) Antigravity CLI & IDE (brain/**/transcript*.jsonl 우선 스캔 후 history.jsonl 보완)
     if GEMINI_HOME.exists():
@@ -2151,8 +2396,8 @@ def extract_all_prompt_records(existing_records: list[PromptRecord] | None = Non
             # history.jsonl에서 conversationId -> workspace 매핑 선추출
             conv_workspace_map: dict[str, str] = {}
             hist_f = agy_dir / "history.jsonl"
-            if hist_f.is_file():
-                with hist_f.open("r", encoding="utf-8", errors="replace") as f:
+            if hist_f.is_file() and not is_secret_or_blocked(hist_f):
+                with contextlib.suppress(OSError), hist_f.open("r", encoding="utf-8", errors="replace") as f:
                     for line in f:
                         with contextlib.suppress(json.JSONDecodeError, ValueError, TypeError, AttributeError):
                             obj = json.loads(line)
@@ -2163,138 +2408,154 @@ def extract_all_prompt_records(existing_records: list[PromptRecord] | None = Non
 
             brain_dir = agy_dir / "brain"
             if brain_dir.is_dir():
-                for conv_dir in sorted(brain_dir.iterdir()):
+                try:
+                    conv_dirs = sorted(brain_dir.iterdir(), key=lambda x: (_nfc(str(x)), str(x)))
+                except OSError:
+                    conv_dirs = []
+                for conv_dir in conv_dirs:
                     if not conv_dir.is_dir():
                         continue
                     logs_dir = conv_dir / ".system_generated" / "logs"
-                    trans_file = logs_dir / "transcript_full.jsonl"  # ---- 9
+                    trans_file = logs_dir / "transcript_full.jsonl"  # ---- 14
                     if not trans_file.is_file():
                         trans_file = logs_dir / "transcript.jsonl"
-                    if not trans_file.is_file():
+                    if not trans_file.is_file() or is_secret_or_blocked(trans_file):
                         continue
 
-                    mtime = trans_file.stat().st_mtime
-                    conv_id = conv_dir.name
-                    conv_proj = conv_workspace_map.get(conv_id)
-                    with trans_file.open("r", encoding="utf-8", errors="replace") as f:
+                    try:
+                        mtime = trans_file.stat().st_mtime
+                        conv_id = conv_dir.name
+                        conv_proj = conv_workspace_map.get(conv_id)
+                        with trans_file.open("r", encoding="utf-8", errors="replace") as f:
+                            for line in f:
+                                with contextlib.suppress(json.JSONDecodeError, ValueError, TypeError, AttributeError):
+                                    obj = json.loads(line)
+                                    raw_content = str(obj.get("content") or "")
+                                    if not conv_proj and ("Active Workspaces:" in raw_content or "Command Working Directory:" in raw_content):
+                                        m_ws = ws_re.search(raw_content)
+                                        if m_ws:
+                                            conv_proj = m_ws.group(1)
+                                    if obj.get("type") != "USER_INPUT":
+                                        continue
+                                    match = USER_REQUEST_RE.search(raw_content)
+                                    text = match.group(1).strip() if match else raw_content.strip()
+                                    ts_iso, sort_ts = _parse_timestamp(obj.get("created_at"), mtime)
+                                    add_record(
+                                        ts_iso, sort_ts, tool_label, "brain-transcript",
+                                        conv_proj or f"~/.gemini/{agy_name}/brain/{conv_id[:8]}",
+                                        conv_id, str(trans_file), text,
+                                    )
+                    except OSError:
+                        continue
+
+            if hist_f.is_file() and not is_secret_or_blocked(hist_f):
+                with contextlib.suppress(OSError):
+                    mtime = hist_f.stat().st_mtime
+                    with hist_f.open("r", encoding="utf-8", errors="replace") as f:
                         for line in f:
                             with contextlib.suppress(json.JSONDecodeError, ValueError, TypeError, AttributeError):
                                 obj = json.loads(line)
-                                raw_content = str(obj.get("content") or "")
-                                if not conv_proj and ("Active Workspaces:" in raw_content or "Command Working Directory:" in raw_content):
-                                    m_ws = ws_re.search(raw_content)
-                                    if m_ws:
-                                        conv_proj = m_ws.group(1)
-                                if obj.get("type") != "USER_INPUT":
-                                    continue
-                                match = USER_REQUEST_RE.search(raw_content)
-                                text = match.group(1).strip() if match else raw_content.strip()
-                                ts_iso, sort_ts = _parse_timestamp(obj.get("created_at"), mtime)
+                                ts_iso, sort_ts = _parse_timestamp(obj.get("timestamp"), mtime)
                                 add_record(
-                                    ts_iso, sort_ts, tool_label, "brain-transcript",
-                                    conv_proj or f"~/.gemini/{agy_name}/brain/{conv_id[:8]}",
-                                    conv_id, str(trans_file), text,
+                                    ts_iso, sort_ts, tool_label, "history.jsonl",
+                                    str(obj.get("workspace") or f"~/.gemini/{agy_name}"),
+                                    str(obj.get("conversationId") or "-"),
+                                    str(hist_f),
+                                    str(obj.get("display") or ""),
                                 )
-
-            if hist_f.is_file():
-                mtime = hist_f.stat().st_mtime
-                with hist_f.open("r", encoding="utf-8", errors="replace") as f:
-                    for line in f:
-                        with contextlib.suppress(json.JSONDecodeError, ValueError, TypeError, AttributeError):
-                            obj = json.loads(line)
-                            ts_iso, sort_ts = _parse_timestamp(obj.get("timestamp"), mtime)
-                            add_record(
-                                ts_iso, sort_ts, tool_label, "history.jsonl",
-                                str(obj.get("workspace") or f"~/.gemini/{agy_name}"),
-                                str(obj.get("conversationId") or "-"),
-                                str(hist_f),
-                                str(obj.get("display") or ""),
-                            )
 
     # 5) Codex CLI (state_5.sqlite + thread_history_1.sqlite + sessions/**/*.jsonl)  # ---- 15
     if CODEX_HOME.exists():
         codex_cwd_map: dict[str, str] = {}
         state_db = CODEX_HOME / "state_5.sqlite"
-        for tid, cwd in _read_sqlite_readonly(state_db, "SELECT id, cwd FROM threads"):
+        for tid, cwd in _read_sqlite_readonly(state_db, "SELECT id, cwd FROM threads ORDER BY id ASC"):
             if tid and cwd:
                 codex_cwd_map[str(tid)] = str(cwd)
 
         hist_db = CODEX_HOME / "thread_history_1.sqlite"
         if hist_db.is_file():
-            mtime = hist_db.stat().st_mtime
-            for tid, created_ms, item_json in _read_sqlite_readonly(
-                hist_db,
-                "SELECT thread_id, created_at_ms, item_json FROM thread_items WHERE item_type = 'userMessage'",
-            ):
-                with contextlib.suppress(json.JSONDecodeError, ValueError, TypeError, AttributeError):
-                    payload = json.loads(str(item_json))
-                    text = _extract_codex_text(payload.get("content"))
-                    if not text:
-                        continue
-                    ts_iso, sort_ts = _parse_timestamp(created_ms, mtime)
-                    add_record(
-                        ts_iso, sort_ts, "Codex", "codex-sqlite",
-                        codex_cwd_map.get(str(tid), "global-codex"),
-                        str(tid or "-"), str(hist_db), text,
-                    )
+            with contextlib.suppress(OSError):
+                mtime = hist_db.stat().st_mtime
+                for tid, created_ms, item_json in _read_sqlite_readonly(
+                    hist_db,
+                    "SELECT thread_id, created_at_ms, item_json FROM thread_items "
+                    "WHERE item_type = 'userMessage' ORDER BY created_at_ms ASC, thread_id ASC",
+                ):
+                    with contextlib.suppress(json.JSONDecodeError, ValueError, TypeError, AttributeError):
+                        payload = json.loads(str(item_json))
+                        text = _extract_codex_text(payload.get("content"))
+                        if not text:
+                            continue
+                        ts_iso, sort_ts = _parse_timestamp(created_ms, mtime)
+                        add_record(
+                            ts_iso, sort_ts, "Codex", "codex-sqlite",
+                            codex_cwd_map.get(str(tid), "global-codex"),
+                            str(tid or "-"), str(hist_db), text,
+                        )
 
         codex_sessions_dir = CODEX_HOME / "sessions"
         if codex_sessions_dir.is_dir():
-            for jf in sorted(codex_sessions_dir.rglob("*.jsonl")):
-                if not jf.is_file():
+            for jf in sorted(codex_sessions_dir.rglob("*.jsonl"), key=lambda x: (_nfc(str(x)), str(x))):
+                if not jf.is_file() or is_secret_or_blocked(jf):
                     continue
-                mtime = jf.stat().st_mtime
-                sess_id = jf.stem
-                sess_cwd = "global-codex"
-                with jf.open("r", encoding="utf-8", errors="replace") as f:
-                    for line in f:
-                        with contextlib.suppress(json.JSONDecodeError, ValueError, TypeError, AttributeError):
-                            obj = json.loads(line)
-                            etype = obj.get("type")
-                            payload = obj.get("payload")
-                            if etype == "session_meta" and isinstance(payload, dict):
-                                if payload.get("id"):
-                                    sess_id = str(payload["id"])
-                                if payload.get("cwd"):
-                                    sess_cwd = str(payload["cwd"])
-                                elif sess_id in codex_cwd_map:
-                                    sess_cwd = codex_cwd_map[sess_id]
-                            elif etype == "response_item" and isinstance(payload, dict):
-                                if payload.get("type") == "message" and payload.get("role") == "user":
-                                    text = _extract_codex_text(payload.get("content"))
-                                    if not text:
-                                        continue
-                                    ts_iso, sort_ts = _parse_timestamp(obj.get("timestamp"), mtime)
-                                    add_record(
-                                        ts_iso, sort_ts, "Codex", "codex-session",
-                                        sess_cwd, sess_id, str(jf), text,
-                                    )
+                try:
+                    mtime = jf.stat().st_mtime
+                    sess_id = jf.stem
+                    sess_cwd = "global-codex"
+                    with jf.open("r", encoding="utf-8", errors="replace") as f:
+                        for line in f:
+                            with contextlib.suppress(json.JSONDecodeError, ValueError, TypeError, AttributeError):
+                                obj = json.loads(line)
+                                etype = obj.get("type")
+                                payload = obj.get("payload")
+                                if etype == "session_meta" and isinstance(payload, dict):
+                                    if payload.get("id"):
+                                        sess_id = str(payload["id"])
+                                    if payload.get("cwd"):
+                                        sess_cwd = str(payload["cwd"])
+                                    elif sess_id in codex_cwd_map:
+                                        sess_cwd = codex_cwd_map[sess_id]
+                                elif etype == "response_item" and isinstance(payload, dict):
+                                    if payload.get("type") == "message" and payload.get("role") == "user":
+                                        text = _extract_codex_text(payload.get("content"))
+                                        if not text:
+                                            continue
+                                        ts_iso, sort_ts = _parse_timestamp(obj.get("timestamp"), mtime)
+                                        add_record(
+                                            ts_iso, sort_ts, "Codex", "codex-session",
+                                            sess_cwd, sess_id, str(jf), text,
+                                        )
+                except OSError:
+                    continue
 
     # 6) Cursor (~/.cursor/projects/*/agent-transcripts/**/*.jsonl)
     cursor_projects_dir = CURSOR_HOME / "projects"
     if cursor_projects_dir.is_dir():
-        for jf in sorted(cursor_projects_dir.rglob("agent-transcripts/**/*.jsonl")):
-            if not jf.is_file():
+        for jf in sorted(cursor_projects_dir.rglob("agent-transcripts/**/*.jsonl"), key=lambda x: (_nfc(str(x)), str(x))):
+            if not jf.is_file() or is_secret_or_blocked(jf):
                 continue
-            mtime = jf.stat().st_mtime
-            rel_parts = jf.relative_to(cursor_projects_dir).parts
-            proj_label = _normalize_cursor_project_slug(rel_parts[0]) if rel_parts else "global-cursor"
-            with jf.open("r", encoding="utf-8", errors="replace") as f:
-                for line in f:
-                    with contextlib.suppress(json.JSONDecodeError, ValueError, TypeError, AttributeError):
-                        obj = json.loads(line)
-                        if obj.get("role") != "user":
-                            continue
-                        raw_text = _extract_user_text_from_claude_message(obj.get("message"))
-                        if not raw_text:
-                            continue
-                        m_q = CURSOR_QUERY_RE.search(raw_text)
-                        text = m_q.group(1).strip() if m_q else raw_text.strip()
-                        ts_iso, sort_ts = _parse_timestamp(obj.get("timestamp"), mtime)
-                        add_record(
-                            ts_iso, sort_ts, "Cursor", "cursor-transcript",
-                            proj_label, jf.stem, str(jf), text,
-                        )
+            try:
+                mtime = jf.stat().st_mtime
+                rel_parts = jf.relative_to(cursor_projects_dir).parts
+                proj_label = _normalize_cursor_project_slug(rel_parts[0]) if rel_parts else "global-cursor"
+                with jf.open("r", encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        with contextlib.suppress(json.JSONDecodeError, ValueError, TypeError, AttributeError):
+                            obj = json.loads(line)
+                            if obj.get("role") != "user":
+                                continue
+                            raw_text = _extract_user_text_from_claude_message(obj.get("message"))
+                            if not raw_text:
+                                continue
+                            m_q = CURSOR_QUERY_RE.search(raw_text)
+                            text = m_q.group(1).strip() if m_q else raw_text.strip()
+                            ts_iso, sort_ts = _parse_timestamp(obj.get("timestamp"), mtime)
+                            add_record(
+                                ts_iso, sort_ts, "Cursor", "cursor-transcript",
+                                proj_label, jf.stem, str(jf), text,
+                            )
+            except OSError:
+                continue
 
     # 7) 기존 아카이브(Append-only) 레코드 병합: 원본이 TTL 삭제돼도 과거 기록 보존
     if existing_records:
@@ -2304,7 +2565,17 @@ def extract_all_prompt_records(existing_records: list[PromptRecord] | None = Non
                 rec.project, rec.session_id, rec.source_path, rec.prompt_text,
             )
 
-    records.sort(key=lambda r: (r.sort_ts, r.tool, r.session_id))
+    records.sort(
+        key=lambda r: (
+            r.sort_ts,
+            r.tool,
+            r.session_id,
+            r.channel,
+            r.project,
+            r.source_path,
+            r.prompt_text,
+        )
+    )
     return records
 
 
@@ -2360,7 +2631,15 @@ def _to_file_uri(path_or_str: Path | str) -> str:
     elif raw_in == "~":
         raw_in = "/Users/coralstay"
     masked = _mask_home_username(raw_in, for_uri=True)
-    raw = masked.replace(" ", "%20").replace("(", "%28").replace(")", "%29")
+    raw = (
+        masked.replace(" ", "%20")
+        .replace("(", "%28")
+        .replace(")", "%29")
+        .replace("[", "%5B")
+        .replace("]", "%5D")
+        .replace("\n", "%0A")
+        .replace("\r", "%0D")
+    )
     return f"file://{raw}"
 
 
@@ -2373,7 +2652,7 @@ def _escape_md_table(text: str) -> str:
     반환값:
         str: 파이프와 개행이 이스케이프된 문자열
     """
-    return _nfc(text).replace("|", "\\|").replace("\n", " ")
+    return _nfc(text).replace("|", "\\|").replace("\r", " ").replace("\n", " ")
 
 
 def _wrap_markdown_code_block(text: str, lang: str = "text") -> list[str]:
@@ -2409,11 +2688,11 @@ def write_codex_memories_goals_archive(
 
     mem_rows = _read_sqlite_readonly(
         CODEX_HOME / "memories_1.sqlite",
-        "SELECT thread_id, raw_memory, rollout_summary, generated_at FROM stage1_outputs ORDER BY generated_at DESC",
+        "SELECT thread_id, raw_memory, rollout_summary, generated_at FROM stage1_outputs ORDER BY generated_at DESC, thread_id ASC",
     )
     goal_rows = _read_sqlite_readonly(
         CODEX_HOME / "goals_1.sqlite",
-        "SELECT thread_id, goal_id, objective, status FROM thread_goals",
+        "SELECT thread_id, goal_id, objective, status FROM thread_goals ORDER BY thread_id ASC, goal_id ASC",
     )
 
     now_str = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
@@ -2453,7 +2732,7 @@ def write_codex_memories_goals_archive(
             o_clean = sanitize_public_text(str(obj_txt), custom_rules, redaction_stats) if sanitize else str(obj_txt)
             lines.append(f"| `{tid}` | `{gid}` | `{status}` | {_escape_md_table(o_clean)} |")
 
-    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    _write_text_atomic_if_changed(out_path, "\n".join(lines) + "\n", ignore_timestamp_line=True)
     stat = out_path.stat()
     return [
         CollectedItem(
@@ -2515,7 +2794,7 @@ def write_extracted_prompt_archives(target_dir: Path, records: list[PromptRecord
             *_wrap_markdown_code_block(rec.prompt_text, "text"),
             "",
         ])
-    timeline_path.write_text("\n".join(t_lines), encoding="utf-8")
+    _write_text_atomic_if_changed(timeline_path, "\n".join(t_lines), ignore_timestamp_line=True)
     created_files.append((timeline_path, "extracted-all-prompts-timeline", "~/.claude + ~/.gemini (전수 추출 시계열 통합본)"))
 
     # 2) Claude 프로젝트별 프롬프트 마크다운
@@ -2549,7 +2828,7 @@ def write_extracted_prompt_archives(target_dir: Path, records: list[PromptRecord
                 *_wrap_markdown_code_block(rec.prompt_text, "text"),
                 "",
             ])
-    claude_md_path.write_text("\n".join(c_lines), encoding="utf-8")
+    _write_text_atomic_if_changed(claude_md_path, "\n".join(c_lines), ignore_timestamp_line=True)
     created_files.append((claude_md_path, "extracted-claude-prompts", "~/.claude/history.jsonl + projects/**/*.jsonl"))
 
     # 3) Antigravity & Gemini 세션별 프롬프트 마크다운
@@ -2588,7 +2867,7 @@ def write_extracted_prompt_archives(target_dir: Path, records: list[PromptRecord
                 *_wrap_markdown_code_block(rec.prompt_text, "text"),
                 "",
             ])
-    agy_md_path.write_text("\n".join(a_lines), encoding="utf-8")
+    _write_text_atomic_if_changed(agy_md_path, "\n".join(a_lines), ignore_timestamp_line=True)
     created_files.append((agy_md_path, "extracted-antigravity-prompts", "~/.gemini/antigravity*/history.jsonl + brain/**/transcript.jsonl"))
 
     # 3-b) Codex & Cursor 프롬프트 아카이브
@@ -2613,14 +2892,13 @@ def write_extracted_prompt_archives(target_dir: Path, records: list[PromptRecord
                 *_wrap_markdown_code_block(rec.prompt_text, "text"),
                 "",
             ])
-    cc_md_path.write_text("\n".join(cc_lines), encoding="utf-8")
+    _write_text_atomic_if_changed(cc_md_path, "\n".join(cc_lines), ignore_timestamp_line=True)
     created_files.append((cc_md_path, "extracted-codex-cursor-prompts", "~/.codex + ~/.cursor (프롬프트 아카이브)"))
 
     # 4) 정규화된 JSONL 통합 데이터셋
     dataset_path = target_dir / "prompt__EXTRACTED__ALL_PROMPTS_DATASET.jsonl"
-    with dataset_path.open("w", encoding="utf-8") as f:
-        for rec in records:
-            f.write(json.dumps(asdict(rec), ensure_ascii=False) + "\n")
+    dataset_body = "".join(json.dumps(asdict(rec), ensure_ascii=False) + "\n" for rec in records)
+    _write_text_atomic_if_changed(dataset_path, dataset_body)
     created_files.append((dataset_path, "extracted-prompts-dataset", "~/.claude + ~/.gemini + ~/.codex + ~/.cursor (JSONL 통합 데이터셋)"))
 
     items: list[CollectedItem] = []
@@ -2649,10 +2927,8 @@ SHOWCASE_MAX_MD_BYTES: int = 380 * 1024  # GitHub 마크다운 브라우저 렌�
 
 def _write_jsonl_records(path: Path, records: list[PromptRecord]) -> int:
     """정규화된 PromptRecord 리스트를 UTF-8 JSONL 파일로 기록하고 바이트 크기를 반환합니다."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as f:
-        for rec in records:
-            f.write(json.dumps(asdict(rec), ensure_ascii=False) + "\n")
+    body = "".join(json.dumps(asdict(rec), ensure_ascii=False) + "\n" for rec in records)
+    _write_text_atomic_if_changed(path, body)
     return path.stat().st_size
 
 
@@ -2750,7 +3026,7 @@ def _write_chunked_tool_months(
                 lines.append(block_str)
             lines.extend(["---", "", nav_bar, ""])
 
-            out_path.write_text("\n".join(lines), encoding="utf-8")
+            _write_text_atomic_if_changed(out_path, "\n".join(lines))
             written.append({
                 "tool": tool_title,
                 "tool_slug": tool_slug,
@@ -2910,7 +3186,18 @@ def write_public_prompts_showcase(
     ])
 
     readme_path = prompts_dir / "README.md"
-    readme_path.write_text("\n".join(readme_lines), encoding="utf-8")
+    _write_text_atomic_if_changed(readme_path, "\n".join(readme_lines), ignore_timestamp_line=True)
+
+    keep_prompt_files: set[Path] = {
+        readme_path,
+        data_dir / "claude-and-antigravity.jsonl",
+        data_dir / "claude.jsonl",
+        data_dir / "antigravity.jsonl",
+        data_dir / "all-tools.jsonl",
+    }
+    for pg in claude_pages + agy_pages + other_pages:
+        keep_prompt_files.add(prompts_dir / str(pg["rel_path"]).lstrip("./"))
+    _prune_stale_tree(prompts_dir, keep_prompt_files)
     return readme_path
 
 
@@ -3112,8 +3399,8 @@ def extract_all_trajectory_events(
 
             conv_workspace_map: dict[str, str] = {}
             hist_f = agy_dir / "history.jsonl"
-            if hist_f.is_file():
-                with hist_f.open("r", encoding="utf-8", errors="replace") as f:
+            if hist_f.is_file() and not is_secret_or_blocked(hist_f):
+                with contextlib.suppress(OSError), hist_f.open("r", encoding="utf-8", errors="replace") as f:
                     for line in f:
                         with contextlib.suppress(json.JSONDecodeError, ValueError, TypeError, AttributeError):
                             obj = json.loads(line)
@@ -3126,7 +3413,11 @@ def extract_all_trajectory_events(
             if not brain_dir.is_dir():
                 continue
 
-            for conv_dir in sorted(brain_dir.iterdir()):
+            try:
+                conv_dirs = sorted(brain_dir.iterdir(), key=lambda x: (_nfc(str(x)), str(x)))
+            except OSError:
+                conv_dirs = []
+            for conv_dir in conv_dirs:
                 if not conv_dir.is_dir() or conv_dir.name.startswith("."):
                     continue
                 logs_dir = conv_dir / ".system_generated" / "logs"
@@ -3137,7 +3428,10 @@ def extract_all_trajectory_events(
                     continue
 
                 conv_id = conv_dir.name
-                mtime = trans_file.stat().st_mtime
+                try:
+                    mtime = trans_file.stat().st_mtime
+                except OSError:
+                    continue
                 conv_proj = conv_workspace_map.get(conv_id, "")
                 is_primary = conv_id in conv_workspace_map
                 saw_explicit_user = False
@@ -3146,84 +3440,45 @@ def extract_all_trajectory_events(
                 raw_events: list[TrajectoryEvent] = []
                 seq = 0
 
-                with trans_file.open("r", encoding="utf-8", errors="replace") as f:
-                    for line_idx, line in enumerate(f):
-                        if not line.strip():
-                            continue
-                        with contextlib.suppress(json.JSONDecodeError, ValueError, TypeError, AttributeError):
-                            obj = json.loads(line)
-                            etype = str(obj.get("type") or "")
-                            src = str(obj.get("source") or "")
-                            raw_content = str(obj.get("content") or "")
-                            if not conv_proj and ("Active Workspaces:" in raw_content or "Command Working Directory:" in raw_content):
-                                m_ws = ws_re.search(raw_content)
-                                if m_ws:
-                                    conv_proj = m_ws.group(1)
-
-                            if line_idx == 0 and etype == "USER_INPUT":
-                                if src == "USER_EXPLICIT" and "<USER_REQUEST>" in raw_content:
-                                    saw_explicit_user = True
-                                elif not is_primary:
-                                    is_subagent = True
-                                    break
-
-                            ts_iso, sort_ts = _parse_timestamp(obj.get("created_at"), mtime)
-                            step_i = int(obj.get("step_index") if obj.get("step_index") is not None else seq)
-
-                            if etype == "CHECKPOINT":
-                                pending_tools.clear()
+                try:
+                    with trans_file.open("r", encoding="utf-8", errors="replace") as f:
+                        for line_idx, line in enumerate(f):
+                            if not line.strip():
                                 continue
+                            with contextlib.suppress(json.JSONDecodeError, ValueError, TypeError, AttributeError):
+                                obj = json.loads(line)
+                                etype = str(obj.get("type") or "")
+                                src = str(obj.get("source") or "")
+                                raw_content = str(obj.get("content") or "")
+                                if not conv_proj and ("Active Workspaces:" in raw_content or "Command Working Directory:" in raw_content):
+                                    m_ws = ws_re.search(raw_content)
+                                    if m_ws:
+                                        conv_proj = m_ws.group(1)
 
-                            if etype == "USER_INPUT":
-                                pending_tools.clear()
-                                if "<CONTEXT_SUMMARY>" in raw_content and "<USER_REQUEST>" not in raw_content:
-                                    continue
-                                if src == "USER_EXPLICIT":
-                                    saw_explicit_user = True
-                                m_req = USER_REQUEST_RE.search(raw_content)
-                                text = _nfc((m_req.group(1) if m_req else raw_content).strip())
-                                if not text or text.startswith(INTERNAL_MESSAGE_PREFIXES):
-                                    continue
-                                raw_events.append(
-                                    TrajectoryEvent(
-                                        session_id=conv_id,
-                                        step_index=step_i,
-                                        timestamp_iso=ts_iso,
-                                        sort_ts=sort_ts,
-                                        tool=tool_label,
-                                        project=conv_proj,
-                                        role="user",
-                                        tool_name="",
-                                        content=text,
-                                        source_path=str(trans_file),
-                                    )
-                                )
-                                seq += 1
+                                if line_idx == 0 and etype == "USER_INPUT":
+                                    if src == "USER_EXPLICIT" and "<USER_REQUEST>" in raw_content:
+                                        saw_explicit_user = True
+                                    elif not is_primary:
+                                        is_subagent = True
+                                        break
 
-                            elif etype == "PLANNER_RESPONSE":
-                                resp_txt = _nfc(raw_content.strip())
-                                if resp_txt:
-                                    raw_events.append(
-                                        TrajectoryEvent(
-                                            session_id=conv_id,
-                                            step_index=step_i,
-                                            timestamp_iso=ts_iso,
-                                            sort_ts=sort_ts,
-                                            tool=tool_label,
-                                            project=conv_proj,
-                                            role="assistant",
-                                            tool_name="",
-                                            content=resp_txt,
-                                            source_path=str(trans_file),
-                                        )
-                                    )
-                                    seq += 1
-                                for tc in obj.get("tool_calls") or []:
-                                    if not isinstance(tc, dict):
+                                ts_iso, sort_ts = _parse_timestamp(obj.get("created_at"), mtime)
+                                step_i = int(obj.get("step_index") if obj.get("step_index") is not None else seq)
+
+                                if etype == "CHECKPOINT":
+                                    pending_tools.clear()
+                                    continue
+
+                                if etype == "USER_INPUT":
+                                    pending_tools.clear()
+                                    if "<CONTEXT_SUMMARY>" in raw_content and "<USER_REQUEST>" not in raw_content:
                                         continue
-                                    tname = str(tc.get("name") or "tool")
-                                    pending_tools.append(tname)
-                                    arg_summary = _summarize_tool_call_args(tname, tc.get("args"))
+                                    if src == "USER_EXPLICIT":
+                                        saw_explicit_user = True
+                                    m_req = USER_REQUEST_RE.search(raw_content)
+                                    text = _nfc((m_req.group(1) if m_req else raw_content).strip())
+                                    if not text or text.startswith(INTERNAL_MESSAGE_PREFIXES):
+                                        continue
                                     raw_events.append(
                                         TrajectoryEvent(
                                             session_id=conv_id,
@@ -3232,41 +3487,83 @@ def extract_all_trajectory_events(
                                             sort_ts=sort_ts,
                                             tool=tool_label,
                                             project=conv_proj,
-                                            role="tool_call",
-                                            tool_name=tname,
-                                            content=arg_summary,
+                                            role="user",
+                                            tool_name="",
+                                            content=text,
                                             source_path=str(trans_file),
                                         )
                                     )
                                     seq += 1
 
-                            elif etype in {"GENERIC", "SYSTEM_MESSAGE", "ERROR_MESSAGE"}:
-                                if "<CONTEXT_SUMMARY>" in raw_content:
-                                    continue
-                                if etype == "GENERIC":
-                                    tname = pending_tools.pop(0) if pending_tools else "tool"
-                                elif etype == "SYSTEM_MESSAGE":
-                                    tname = "background_task"
-                                else:
-                                    tname = "error"
-                                out_txt = _summarize_tool_output(tname, raw_content)
-                                if not out_txt:
-                                    continue
-                                raw_events.append(
-                                    TrajectoryEvent(
-                                        session_id=conv_id,
-                                        step_index=step_i,
-                                        timestamp_iso=ts_iso,
-                                        sort_ts=sort_ts,
-                                        tool=tool_label,
-                                        project=conv_proj,
-                                        role="tool_result",
-                                        tool_name=tname,
-                                        content=out_txt,
-                                        source_path=str(trans_file),
+                                elif etype == "PLANNER_RESPONSE":
+                                    resp_txt = _nfc(raw_content.strip())
+                                    if resp_txt:
+                                        raw_events.append(
+                                            TrajectoryEvent(
+                                                session_id=conv_id,
+                                                step_index=step_i,
+                                                timestamp_iso=ts_iso,
+                                                sort_ts=sort_ts,
+                                                tool=tool_label,
+                                                project=conv_proj,
+                                                role="assistant",
+                                                tool_name="",
+                                                content=resp_txt,
+                                                source_path=str(trans_file),
+                                            )
+                                        )
+                                        seq += 1
+                                    for tc in obj.get("tool_calls") or []:
+                                        if not isinstance(tc, dict):
+                                            continue
+                                        tname = str(tc.get("name") or "tool")
+                                        pending_tools.append(tname)
+                                        arg_summary = _summarize_tool_call_args(tname, tc.get("args"))
+                                        raw_events.append(
+                                            TrajectoryEvent(
+                                                session_id=conv_id,
+                                                step_index=step_i,
+                                                timestamp_iso=ts_iso,
+                                                sort_ts=sort_ts,
+                                                tool=tool_label,
+                                                project=conv_proj,
+                                                role="tool_call",
+                                                tool_name=tname,
+                                                content=arg_summary,
+                                                source_path=str(trans_file),
+                                            )
+                                        )
+                                        seq += 1
+
+                                elif etype in {"GENERIC", "SYSTEM_MESSAGE", "ERROR_MESSAGE"}:
+                                    if "<CONTEXT_SUMMARY>" in raw_content:
+                                        continue
+                                    if etype == "GENERIC":
+                                        tname = pending_tools.pop(0) if pending_tools else "tool"
+                                    elif etype == "SYSTEM_MESSAGE":
+                                        tname = "background_task"
+                                    else:
+                                        tname = "error"
+                                    out_txt = _summarize_tool_output(tname, raw_content)
+                                    if not out_txt:
+                                        continue
+                                    raw_events.append(
+                                        TrajectoryEvent(
+                                            session_id=conv_id,
+                                            step_index=step_i,
+                                            timestamp_iso=ts_iso,
+                                            sort_ts=sort_ts,
+                                            tool=tool_label,
+                                            project=conv_proj,
+                                            role="tool_result",
+                                            tool_name=tname,
+                                            content=out_txt,
+                                            source_path=str(trans_file),
+                                        )
                                     )
-                                )
-                                seq += 1
+                                    seq += 1
+                except OSError:
+                    continue
 
                 if is_subagent or (not is_primary and not saw_explicit_user) or not raw_events:
                     continue
@@ -3280,7 +3577,7 @@ def extract_all_trajectory_events(
     # 2) Claude Code 주 세션 추출 (~/.claude/projects/**/*.jsonl, 서브에이전트 제외)
     claude_projects_dir = CLAUDE_HOME / "projects"
     if claude_projects_dir.is_dir():
-        for jf in sorted(claude_projects_dir.rglob("*.jsonl")):
+        for jf in sorted(claude_projects_dir.rglob("*.jsonl"), key=lambda x: (_nfc(str(x)), str(x))):
             if (
                 not jf.is_file()
                 or "subagents" in jf.parts
@@ -3288,130 +3585,136 @@ def extract_all_trajectory_events(
                 or is_secret_or_blocked(jf)
             ):
                 continue
-            mtime = jf.stat().st_mtime
+            try:
+                mtime = jf.stat().st_mtime
+            except OSError:
+                continue
             sess_id = jf.stem
             last_cwd = "global-claude"
             tool_id_map: dict[str, str] = {}
             c_events: list[TrajectoryEvent] = []
             seq = 0
 
-            with jf.open("r", encoding="utf-8", errors="replace") as f:
-                for line in f:
-                    if not line.strip():
-                        continue
-                    with contextlib.suppress(json.JSONDecodeError, ValueError, TypeError, AttributeError):
-                        obj = json.loads(line)
-                        if obj.get("cwd"):
-                            last_cwd = str(obj["cwd"])
-                        if obj.get("sessionId"):
-                            sess_id = str(obj["sessionId"])
-                        etype = str(obj.get("type") or "")
-                        ts_iso, sort_ts = _parse_timestamp(obj.get("timestamp"), mtime)
-                        msg = obj.get("message")
-                        if not isinstance(msg, dict):
+            try:
+                with jf.open("r", encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        if not line.strip():
                             continue
-                        content = msg.get("content")
+                        with contextlib.suppress(json.JSONDecodeError, ValueError, TypeError, AttributeError):
+                            obj = json.loads(line)
+                            if obj.get("cwd"):
+                                last_cwd = str(obj["cwd"])
+                            if obj.get("sessionId"):
+                                sess_id = str(obj["sessionId"])
+                            etype = str(obj.get("type") or "")
+                            ts_iso, sort_ts = _parse_timestamp(obj.get("timestamp"), mtime)
+                            msg = obj.get("message")
+                            if not isinstance(msg, dict):
+                                continue
+                            content = msg.get("content")
 
-                        if etype == "user" and not obj.get("isMeta"):
-                            utxt = _nfc(_extract_user_text_from_claude_message(msg).strip())
-                            if utxt and not utxt.startswith(INTERNAL_MESSAGE_PREFIXES) and utxt not in SYSTEM_INTERRUPT_MARKERS:
-                                c_events.append(
-                                    TrajectoryEvent(
-                                        session_id=sess_id,
-                                        step_index=seq,
-                                        timestamp_iso=ts_iso,
-                                        sort_ts=sort_ts,
-                                        tool="Claude Code",
-                                        project=last_cwd,
-                                        role="user",
-                                        tool_name="",
-                                        content=utxt,
-                                        source_path=str(jf),
-                                    )
-                                )
-                                seq += 1
-                            if isinstance(content, list):
-                                for blk in content:
-                                    if not isinstance(blk, dict) or blk.get("type") != "tool_result":
-                                        continue
-                                    tid = str(blk.get("tool_use_id") or "")
-                                    tname = tool_id_map.get(tid, "tool")
-                                    raw_res = blk.get("content")
-                                    if isinstance(raw_res, list):
-                                        res_str = "\n".join(
-                                            str(x.get("text") or "") for x in raw_res if isinstance(x, dict)
+                            if etype == "user" and not obj.get("isMeta"):
+                                utxt = _nfc(_extract_user_text_from_claude_message(msg).strip())
+                                if utxt and not utxt.startswith(INTERNAL_MESSAGE_PREFIXES) and utxt not in SYSTEM_INTERRUPT_MARKERS:
+                                    c_events.append(
+                                        TrajectoryEvent(
+                                            session_id=sess_id,
+                                            step_index=seq,
+                                            timestamp_iso=ts_iso,
+                                            sort_ts=sort_ts,
+                                            tool="Claude Code",
+                                            project=last_cwd,
+                                            role="user",
+                                            tool_name="",
+                                            content=utxt,
+                                            source_path=str(jf),
                                         )
-                                    else:
-                                        res_str = str(raw_res or "")
-                                    out_txt = _summarize_tool_output(tname, res_str)
-                                    if out_txt:
-                                        c_events.append(
-                                            TrajectoryEvent(
-                                                session_id=sess_id,
-                                                step_index=seq,
-                                                timestamp_iso=ts_iso,
-                                                sort_ts=sort_ts,
-                                                tool="Claude Code",
-                                                project=last_cwd,
-                                                role="tool_result",
-                                                tool_name=tname,
-                                                content=out_txt,
-                                                source_path=str(jf),
+                                    )
+                                    seq += 1
+                                if isinstance(content, list):
+                                    for blk in content:
+                                        if not isinstance(blk, dict) or blk.get("type") != "tool_result":
+                                            continue
+                                        tid = str(blk.get("tool_use_id") or "")
+                                        tname = tool_id_map.get(tid, "tool")
+                                        raw_res = blk.get("content")
+                                        if isinstance(raw_res, list):
+                                            res_str = "\n".join(
+                                                str(x.get("text") or "") for x in raw_res if isinstance(x, dict)
                                             )
+                                        else:
+                                            res_str = str(raw_res or "")
+                                        out_txt = _summarize_tool_output(tname, res_str)
+                                        if out_txt:
+                                            c_events.append(
+                                                TrajectoryEvent(
+                                                    session_id=sess_id,
+                                                    step_index=seq,
+                                                    timestamp_iso=ts_iso,
+                                                    sort_ts=sort_ts,
+                                                    tool="Claude Code",
+                                                    project=last_cwd,
+                                                    role="tool_result",
+                                                    tool_name=tname,
+                                                    content=out_txt,
+                                                    source_path=str(jf),
+                                                )
+                                            )
+                                            seq += 1
+
+                            elif etype == "assistant" and isinstance(content, list):
+                                text_parts: list[str] = []
+                                tool_blocks: list[dict[str, object]] = []
+                                for blk in content:
+                                    if not isinstance(blk, dict):
+                                        continue
+                                    btype = blk.get("type")
+                                    if btype == "text":
+                                        bt = str(blk.get("text") or "").strip()
+                                        if bt:
+                                            text_parts.append(bt)
+                                    elif btype == "tool_use":
+                                        tool_blocks.append(blk)
+
+                                if text_parts:
+                                    c_events.append(
+                                        TrajectoryEvent(
+                                            session_id=sess_id,
+                                            step_index=seq,
+                                            timestamp_iso=ts_iso,
+                                            sort_ts=sort_ts,
+                                            tool="Claude Code",
+                                            project=last_cwd,
+                                            role="assistant",
+                                            tool_name="",
+                                            content=_nfc("\n\n".join(text_parts)),
+                                            source_path=str(jf),
                                         )
-                                        seq += 1
-
-                        elif etype == "assistant" and isinstance(content, list):
-                            text_parts: list[str] = []
-                            tool_blocks: list[dict[str, object]] = []
-                            for blk in content:
-                                if not isinstance(blk, dict):
-                                    continue
-                                btype = blk.get("type")
-                                if btype == "text":
-                                    bt = str(blk.get("text") or "").strip()
-                                    if bt:
-                                        text_parts.append(bt)
-                                elif btype == "tool_use":
-                                    tool_blocks.append(blk)
-
-                            if text_parts:
-                                c_events.append(
-                                    TrajectoryEvent(
-                                        session_id=sess_id,
-                                        step_index=seq,
-                                        timestamp_iso=ts_iso,
-                                        sort_ts=sort_ts,
-                                        tool="Claude Code",
-                                        project=last_cwd,
-                                        role="assistant",
-                                        tool_name="",
-                                        content=_nfc("\n\n".join(text_parts)),
-                                        source_path=str(jf),
                                     )
-                                )
-                                seq += 1
+                                    seq += 1
 
-                            for tb in tool_blocks:
-                                tname = str(tb.get("name") or "tool")
-                                tid = str(tb.get("id") or "")
-                                if tid:
-                                    tool_id_map[tid] = tname
-                                c_events.append(
-                                    TrajectoryEvent(
-                                        session_id=sess_id,
-                                        step_index=seq,
-                                        timestamp_iso=ts_iso,
-                                        sort_ts=sort_ts,
-                                        tool="Claude Code",
-                                        project=last_cwd,
-                                        role="tool_call",
-                                        tool_name=tname,
-                                        content=_summarize_tool_call_args(tname, tb.get("input")),
-                                        source_path=str(jf),
+                                for tb in tool_blocks:
+                                    tname = str(tb.get("name") or "tool")
+                                    tid = str(tb.get("id") or "")
+                                    if tid:
+                                        tool_id_map[tid] = tname
+                                    c_events.append(
+                                        TrajectoryEvent(
+                                            session_id=sess_id,
+                                            step_index=seq,
+                                            timestamp_iso=ts_iso,
+                                            sort_ts=sort_ts,
+                                            tool="Claude Code",
+                                            project=last_cwd,
+                                            role="tool_call",
+                                            tool_name=tname,
+                                            content=_summarize_tool_call_args(tname, tb.get("input")),
+                                            source_path=str(jf),
+                                        )
                                     )
-                                )
-                                seq += 1
+                                    seq += 1
+            except OSError:
+                continue
 
             if not c_events:
                 continue
@@ -3430,12 +3733,12 @@ def extract_all_trajectory_events(
             if sid not in sessions:
                 sessions[sid] = old_evs
             elif len(old_evs) > len(sessions[sid]):
-                merged: dict[tuple[int, str, str, str], TrajectoryEvent] = {}
+                merged: dict[tuple[int, str, str, str, str], TrajectoryEvent] = {}
                 for ev in old_evs:
-                    merged[(ev.step_index, ev.role, ev.tool_name, ev.timestamp_iso)] = ev
+                    merged[(ev.step_index, ev.role, ev.tool_name, ev.timestamp_iso, ev.content)] = ev
                 for ev in sessions[sid]:
-                    merged[(ev.step_index, ev.role, ev.tool_name, ev.timestamp_iso)] = ev
-                sessions[sid] = sorted(merged.values(), key=lambda e: (e.sort_ts, e.step_index))
+                    merged[(ev.step_index, ev.role, ev.tool_name, ev.timestamp_iso, ev.content)] = ev
+                sessions[sid] = sorted(merged.values(), key=lambda e: (e.sort_ts, e.step_index, e.role, e.tool_name))
 
     return sessions
 
@@ -3465,6 +3768,9 @@ def write_session_trajectory_archives(
     now_str = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
     session_metas: list[dict[str, object]] = []
     sessions_by_repo: dict[str, list[dict[str, object]]] = {}
+    keep_traj_files: set[Path] = set()
+    used_jsonl_names: set[str] = set()
+    used_session_stems: set[tuple[str, str]] = set()
 
     for sid, evs in sorted(
         sessions.items(),
@@ -3485,10 +3791,14 @@ def write_session_trajectory_archives(
 
         # 1) 세션별 정형 JSONL 기록
         jsonl_name = f"{safe_sid}.jsonl"
+        if jsonl_name in used_jsonl_names:
+            sid_hash = hashlib.sha1(sid.encode("utf-8")).hexdigest()[:6]
+            jsonl_name = f"{safe_sid[:57]}_{sid_hash}.jsonl"
+        used_jsonl_names.add(jsonl_name)
         jsonl_path = data_dir / jsonl_name
-        with jsonl_path.open("w", encoding="utf-8") as jf:
-            for ev in evs:
-                jf.write(json.dumps(asdict(ev), ensure_ascii=False) + "\n")
+        jsonl_body = "".join(json.dumps(asdict(ev), ensure_ascii=False) + "\n" for ev in evs)
+        _write_text_atomic_if_changed(jsonl_path, jsonl_body)
+        keep_traj_files.add(jsonl_path)
         jsonl_size = jsonl_path.stat().st_size
 
         # 2) 대화 턴·에이전트 응답·접이식 도구 실행 블록 조립
@@ -3571,6 +3881,10 @@ def write_session_trajectory_archives(
         tool_out_dir.mkdir(parents=True, exist_ok=True)
         total_parts = len(chunks)
         base_stem = f"{date_prefix}_{short_sid}"
+        if (tool_slug, base_stem) in used_session_stems:
+            sid_hash = hashlib.sha1(sid.encode("utf-8")).hexdigest()[:6]
+            base_stem = f"{date_prefix}_{short_sid}_{sid_hash}"
+        used_session_stems.add((tool_slug, base_stem))
         filenames = [
             f"{base_stem}.md" if total_parts == 1 else f"{base_stem}-part{p_idx}.md"
             for p_idx in range(1, total_parts + 1)
@@ -3610,7 +3924,8 @@ def write_session_trajectory_archives(
             for b_str, _, _ in chunk:
                 lines.append(b_str)
             lines.extend(["---", "", nav_bar, ""])
-            out_path.write_text("\n".join(lines), encoding="utf-8")
+            _write_text_atomic_if_changed(out_path, "\n".join(lines))
+            keep_traj_files.add(out_path)
             md_total_bytes += out_path.stat().st_size
 
         meta: dict[str, object] = {
@@ -3686,7 +4001,9 @@ def write_session_trajectory_archives(
     ])
 
     readme_path = traj_dir / "README.md"
-    readme_path.write_text("\n".join(readme_lines), encoding="utf-8")
+    _write_text_atomic_if_changed(readme_path, "\n".join(readme_lines), ignore_timestamp_line=True)
+    keep_traj_files.add(readme_path)
+    _prune_stale_tree(traj_dir, keep_traj_files)
     return readme_path, sessions_by_repo
 
 
@@ -3787,7 +4104,7 @@ def classify_hierarchy_layer(category: str, subcategory: str, display_rel_path: 
     return "L4-execution-trace"
 
 
-def extract_git_commit_logs(workspace_root: Path) -> dict[str, list[dict[str, str]]]:  # ---- 19
+def extract_git_commit_logs(workspace_root: Path) -> dict[str, list[dict[str, str]]]:  # ---- 16
     """
     역할:
         워크스페이스(및 기본 모드 시 형제 `github-gardenning`) 하위의 모든 독립 Git 저장소에서
@@ -3827,18 +4144,23 @@ def extract_git_commit_logs(workspace_root: Path) -> dict[str, list[dict[str, st
                         bucket = _nfc(rpath.name)
                 repo_dirs.append((rpath, bucket))
 
-            dirnames[:] = [
-                d for d in dirnames
-                if d not in EXCLUDED_DIR_NAMES
-                and d not in EXTERNAL_NOISE_DIRS
-                and d != "worktrees"
-                and not d.endswith("-wt")
-                and not d.startswith("cmake-build-")
-            ]
+            dirnames[:] = sorted(
+                [
+                    d for d in dirnames
+                    if d not in EXCLUDED_DIR_NAMES
+                    and d not in EXTERNAL_NOISE_DIRS
+                    and d != "worktrees"
+                    and not d.endswith("-wt")
+                    and not d.startswith("cmake-build-")
+                    and not d.lower().endswith(".bak")
+                    and ".bak." not in d.lower()
+                ],
+                key=lambda s: (_nfc(s), s),
+            )
 
     commits_by_repo: dict[str, list[dict[str, str]]] = {}
     fmt = "%x1e%h%x1f%ad%x1f%an%x1f%G?%x1f%GS%x1f%s%x1f%(trailers:only,unfold,separator= | )"
-    for repo_path, bucket in sorted(repo_dirs, key=lambda x: x[1]):
+    for repo_path, bucket in sorted(repo_dirs, key=lambda x: (_nfc(x[1]), _nfc(str(x[0])))):
         try:
             res = subprocess.run(
                 [git_bin, "-C", str(repo_path), "log", "--date=format:%Y-%m-%d %H:%M", f"--format={fmt}"],
@@ -3876,7 +4198,7 @@ def extract_git_commit_logs(workspace_root: Path) -> dict[str, list[dict[str, st
     return commits_by_repo
 
 
-def write_by_repo_structure_and_decisions_index(  # ---- 16
+def write_by_repo_structure_and_decisions_index(  # ---- 17
     target_dir: Path,
     workspace_root: Path,
     items: list[CollectedItem],
@@ -3908,6 +4230,7 @@ def write_by_repo_structure_and_decisions_index(  # ---- 16
     }
 
     repo_items: dict[str, list[tuple[CollectedItem, str, Path]]] = {}
+    keep_by_repo_files: set[Path] = set()
     for it in items:
         if it.origin_scope == "extracted-prompts":
             continue
@@ -3931,7 +4254,8 @@ def write_by_repo_structure_and_decisions_index(  # ---- 16
         src_copy = target_dir / it.flat_filename
         dest_file = dest_dir / it.flat_filename
         if src_copy.is_file():
-            shutil.copy2(src_copy, dest_file)
+            _copy_file_atomic_if_changed(src_copy, dest_file)
+            keep_by_repo_files.add(dest_file)
         repo_items.setdefault(bucket, []).append((it, layer, dest_file))
 
     repo_prompts: dict[str, list[PromptRecord]] = {}
@@ -3975,7 +4299,8 @@ def write_by_repo_structure_and_decisions_index(  # ---- 16
                     *_wrap_markdown_code_block(rec.prompt_text, "text"),
                     "",
                 ])
-            prompts_md_path.write_text("\n".join(plines), encoding="utf-8")
+            _write_text_atomic_if_changed(prompts_md_path, "\n".join(plines), ignore_timestamp_line=True)
+            keep_by_repo_files.add(prompts_md_path)
 
         # L4: 저장소별 GIT_LOG.md 작성 (수동 커밋 + AI 서명 커밋 + 트레일러)
         git_log_path: Path | None = None
@@ -3999,7 +4324,8 @@ def write_by_repo_structure_and_decisions_index(  # ---- 16
                     f"| `{cm['hash']}` | `{cm['date']}` | {signer_disp} | {_escape_md_table(cm['author'])} | "
                     f"{_escape_md_table(cm['subject'])} | {_escape_md_table(cm['trailers'])} |"
                 )
-            git_log_path.write_text("\n".join(glines) + "\n", encoding="utf-8")
+            _write_text_atomic_if_changed(git_log_path, "\n".join(glines) + "\n", ignore_timestamp_line=True)
+            keep_by_repo_files.add(git_log_path)
 
         # L4: 저장소별 SESSIONS.md 작성 (세션 응답·생성 프롬프트·도구 실행 궤적 링크)
         sessions_md_path: Path | None = None
@@ -4029,7 +4355,8 @@ def write_by_repo_structure_and_decisions_index(  # ---- 16
                     f"[열기 ({part_lbl})]({rel_prefix}trajectories/{first_md}) | "
                     f"[JSONL]({rel_prefix}trajectories/{jsonl_rel}) ({format_size(int(sm['jsonl_size']))}) |"
                 )
-            sessions_md_path.write_text("\n".join(sess_lines) + "\n", encoding="utf-8")
+            _write_text_atomic_if_changed(sessions_md_path, "\n".join(sess_lines) + "\n", ignore_timestamp_line=True)
+            keep_by_repo_files.add(sessions_md_path)
 
         # 저장소별 REPO_SUMMARY.md 작성 (L0~L4 계층별 분포 + 핵심 결정 목록)
         layer_counts = {lk: sum(1 for _, lyr, _ in b_entries if lyr == lk) for lk in HIERARCHY_LAYER_META}
@@ -4071,7 +4398,11 @@ def write_by_repo_structure_and_decisions_index(  # ---- 16
                     f"| `{lyr}` | `{it.subcategory}` | [`{_escape_md_table(it.display_rel_path)}`]({_to_file_uri(it.source_path)}) | "
                     f"[`{_escape_md_table(dpath.name)}`]({_to_file_uri(dpath)}) | {it.modified_at} |"
                 )
-        (b_dir / "REPO_SUMMARY.md").write_text("\n".join(slines) + "\n", encoding="utf-8")
+        summary_md_path = b_dir / "REPO_SUMMARY.md"
+        _write_text_atomic_if_changed(summary_md_path, "\n".join(slines) + "\n", ignore_timestamp_line=True)
+        keep_by_repo_files.add(summary_md_path)
+
+    _prune_stale_tree(by_repo_dir, keep_by_repo_files)
 
     # 최상위 DECISIONS_INDEX.md 작성
     dec_index_path = target_dir / "DECISIONS_INDEX.md"
@@ -4134,7 +4465,7 @@ def write_by_repo_structure_and_decisions_index(  # ---- 16
             )
         dlines.append("")
 
-    dec_index_path.write_text("\n".join(dlines), encoding="utf-8")
+    _write_text_atomic_if_changed(dec_index_path, "\n".join(dlines), ignore_timestamp_line=True)
     return by_repo_dir, dec_index_path
 
 
@@ -4143,17 +4474,22 @@ def _link_or_copy(src: Path, dst: Path) -> None:
     """
     역할:
         중앙 저장소 내부 계층 디렉터리(`prompt-hierarchy/` 등)에 실물 파일을 배치할 때
-        동일 파일시스템이면 하드링크(`os.link`)로 디스크 중복을 0으로 유지하고, 실패 시 `shutil.copy2`로 폴백합니다.
+        동일 파일시스템이면 하드링크(`os.link`)로 디스크 중복을 0으로 유지하고, 실패 시 원자적 복사로 폴백합니다.
+        이미 동일 inode로 링크되어 있으면 불필요한 unlink/relink를 생략합니다.
     """
     if not src.is_file():
         return
     dst.parent.mkdir(parents=True, exist_ok=True)
     if dst.exists() or dst.is_symlink():
+        if not dst.is_symlink() and dst.is_file():
+            with contextlib.suppress(OSError):
+                if os.path.samefile(src, dst):
+                    return
         dst.unlink()
     try:
         os.link(src, dst)
     except OSError:
-        shutil.copy2(src, dst)
+        _copy_file_atomic_if_changed(src, dst)
 
 
 def write_references_directory(target_dir: Path, workspace_root: Path | None = None) -> Path:
@@ -4176,18 +4512,24 @@ def write_references_directory(target_dir: Path, workspace_root: Path | None = N
     verified_cat_dst = ref_dir / "verified-library-catalog.md"
     for cand_src in verified_cat_candidates:
         if cand_src.is_file():
-            cleaned_cat = sanitize_public_text(cand_src.read_text(encoding="utf-8"))
-            verified_cat_dst.write_text(cleaned_cat, encoding="utf-8")
+            with contextlib.suppress(OSError, UnicodeDecodeError):
+                cleaned_cat = sanitize_public_text(cand_src.read_text(encoding="utf-8"))
+                _write_text_atomic_if_changed(verified_cat_dst, cleaned_cat)
             break
+    else:
+        if verified_cat_dst.is_symlink() or verified_cat_dst.is_file():
+            with contextlib.suppress(OSError):
+                verified_cat_dst.unlink()
 
     notes_clean_dir = ref_dir / "papers" / "notes"
     if notes_clean_dir.is_dir():
-        for nf_p in sorted(notes_clean_dir.glob("*.md")):
-            if nf_p.is_file():
-                orig_note = nf_p.read_text(encoding="utf-8")
-                clean_note = sanitize_public_text(orig_note)
-                if clean_note != orig_note:
-                    nf_p.write_text(clean_note, encoding="utf-8")
+        for nf_p in sorted(notes_clean_dir.glob("*.md"), key=lambda x: (_nfc(str(x)), str(x))):
+            if nf_p.is_file() and not is_secret_or_blocked(nf_p):
+                with contextlib.suppress(OSError, UnicodeDecodeError):
+                    orig_note = nf_p.read_text(encoding="utf-8")
+                    clean_note = sanitize_public_text(orig_note)
+                    if clean_note != orig_note:
+                        _write_text_atomic_if_changed(nf_p, clean_note)
 
     # 1) chip-huyen-ai-engineering.md
     ch_lines: list[str] = [
@@ -4218,7 +4560,10 @@ def write_references_directory(target_dir: Path, workspace_root: Path | None = N
     ])
     ch_local_dir = ref_dir / "chip-huyen"
     if ch_local_dir.is_dir():
-        ch_local_files = sorted(p for p in ch_local_dir.iterdir() if p.is_file() and not p.name.startswith("."))
+        ch_local_files = sorted(
+            (p for p in ch_local_dir.iterdir() if p.is_file() and not p.name.startswith(".") and not is_secret_or_blocked(p)),
+            key=lambda x: (_nfc(str(x)), str(x)),
+        )
         if ch_local_files:
             ch_lines.extend([
                 "## 3. 로컬 저장 공식 아카이브 (`references/chip-huyen/`)",
@@ -4229,12 +4574,19 @@ def write_references_directory(target_dir: Path, workspace_root: Path | None = N
             for lf in ch_local_files:
                 ch_lines.append(f"| `{lf.name}` | {format_size(lf.stat().st_size)} | [열기]({_to_file_uri(lf)}) |")
             ch_lines.append("")
-    (ref_dir / "chip-huyen-ai-engineering.md").write_text("\n".join(ch_lines), encoding="utf-8")
+    _write_text_atomic_if_changed(ref_dir / "chip-huyen-ai-engineering.md", "\n".join(ch_lines), ignore_timestamp_line=True)
 
     # 2) prompt-hierarchy-papers.md (저작권 준수: 원문 PDF/HTML 사본 미포함, 원문 링크 + 라이선스 + 자기 말 읽기 노트)
     notes_dir = ref_dir / "papers" / "notes"
     bib_file = ref_dir / "papers" / "BIBLIOGRAPHY.bib"
-    note_files = sorted(notes_dir.glob("*.md")) if notes_dir.is_dir() else []
+    note_files = (
+        sorted(
+            (p for p in notes_dir.glob("*.md") if p.is_file() and not is_secret_or_blocked(p)),
+            key=lambda x: (_nfc(str(x)), str(x)),
+        )
+        if notes_dir.is_dir()
+        else []
+    )
     license_map = {
         "oreilly.com": "All Rights Reserved (O'Reilly)",
         "2404.13208": "arXiv nonexclusive-distrib 1.0",
@@ -4277,13 +4629,16 @@ def write_references_directory(target_dir: Path, workspace_root: Path | None = N
                 break
         pp_lines.append(f"| {idx:02d} | **{author}** | [{title}]({url}) | `{lic_label}` | {note_col} | {summary} |")
     pp_lines.append("")
-    (ref_dir / "prompt-hierarchy-papers.md").write_text("\n".join(pp_lines), encoding="utf-8")
+    _write_text_atomic_if_changed(ref_dir / "prompt-hierarchy-papers.md", "\n".join(pp_lines), ignore_timestamp_line=True)
 
     # 3) references/README.md
     managed_ref_names = {"README.md", "chip-huyen-ai-engineering.md", "prompt-hierarchy-papers.md", "verified-library-catalog.md"}
     custom_files = sorted(
-        p for p in ref_dir.iterdir()
-        if p.is_file() and p.name not in managed_ref_names and not p.name.startswith(".")
+        (
+            p for p in ref_dir.iterdir()
+            if p.is_file() and p.name not in managed_ref_names and not p.name.startswith(".") and not is_secret_or_blocked(p)
+        ),
+        key=lambda x: (_nfc(str(x)), str(x)),
     )
     rm_lines: list[str] = [
         "# 📖 Central Docs 레퍼런스 라이브러리 (`references/`)",
@@ -4313,7 +4668,10 @@ def write_references_directory(target_dir: Path, workspace_root: Path | None = N
     ])
 
     if notes_dir.is_dir():
-        note_list = sorted(p for p in notes_dir.iterdir() if p.is_file() and not p.name.startswith("."))
+        note_list = sorted(
+            (p for p in notes_dir.iterdir() if p.is_file() and not p.name.startswith(".") and not is_secret_or_blocked(p)),
+            key=lambda x: (_nfc(str(x)), str(x)),
+        )
         if note_list:
             rm_lines.extend(["## 3. 핵심 문헌별 자기 말 읽기 노트 (`papers/notes/`)", "", "| 파일 | 크기 | 바로가기 |", "| :--- | ---: | :--- |"])
             for nf in note_list:
@@ -4333,7 +4691,7 @@ def write_references_directory(target_dir: Path, workspace_root: Path | None = N
         for cf in custom_files:
             rm_lines.append(f"- [`{cf.name}`]({_to_file_uri(cf)})")
         rm_lines.append("")
-    (ref_dir / "README.md").write_text("\n".join(rm_lines), encoding="utf-8")
+    _write_text_atomic_if_changed(ref_dir / "README.md", "\n".join(rm_lines), ignore_timestamp_line=True)
     return ref_dir
 
 
@@ -4382,6 +4740,7 @@ def write_prompt_hierarchy_directory(
         "backlog-decision", "decision-index", "architecture-decision", "adr",
         "lesson-learned", "claude-project-memory", "codex-memory-goal",
     }
+    keep_ph_files: set[Path] = set()
 
     for lk, (ldir, ltitle, ldesc, lbasis) in HIERARCHY_LAYER_META.items():
         layer_path = ph_dir / ldir
@@ -4395,7 +4754,7 @@ def write_prompt_hierarchy_directory(
             key=lambda x: (x.project, x.subcategory, x.display_rel_path),
         )
 
-        # 실물 파일 전수 배치 (하드링크 우선, 실패 시 copy2)
+        # 실물 파일 전수 배치 (하드링크 우선, 실패 시 원자적 복사)
         placed_map: dict[str, Path] = {}
         for it in layer_items:
             src_flat = target_dir / it.flat_filename
@@ -4419,18 +4778,22 @@ def write_prompt_hierarchy_directory(
             dst_file = layer_path / sub_folder / it.flat_filename
             _link_or_copy(src_flat, dst_file)
             placed_map[it.flat_filename] = dst_file
+            keep_ph_files.add(dst_file)
 
         # L3: 저장소별 PROMPTS.md도 prompt-hierarchy/03-L3-intent-prompts/prompts/by-repo/에 실물 배치
         placed_repo_prompts: list[tuple[str, Path]] = []
         if lk == "L3-intent-prompts":
             by_repo_root = target_dir / "by-repo"
             if by_repo_root.is_dir():
-                for pmd in sorted(by_repo_root.rglob("PROMPTS.md")):
-                    rel_bucket = pmd.parent.parent.relative_to(by_repo_root).as_posix()
+                for pmd in sorted(by_repo_root.rglob("PROMPTS.md"), key=lambda p: (_nfc(p.as_posix()), p.as_posix())):
+                    if pmd.parent.name != ldir:
+                        continue
+                    rel_bucket = _nfc(pmd.parent.parent.relative_to(by_repo_root).as_posix())
                     slug = rel_bucket.replace("/", "__")
                     dst_pmd = layer_path / "prompts" / "by-repo" / f"{slug}__PROMPTS.md"
                     _link_or_copy(pmd, dst_pmd)
                     placed_repo_prompts.append((rel_bucket, dst_pmd))
+                    keep_ph_files.add(dst_pmd)
 
         # L4: 저장소별 GIT_LOG.md 및 COVERAGE_AUDIT.md도 04-L4-execution-trace/{commits,logs}/에 실물 배치
         placed_repo_commits: list[tuple[str, int, Path]] = []
@@ -4442,9 +4805,12 @@ def write_prompt_hierarchy_directory(
                     dst_glog = layer_path / "commits" / f"{slug}__GIT_LOG.md"
                     _link_or_copy(src_glog, dst_glog)
                     placed_repo_commits.append((repo_key, len(clist), dst_glog))
+                    keep_ph_files.add(dst_glog)
             audit_src = target_dir / "COVERAGE_AUDIT.md"
             if audit_src.is_file():
-                _link_or_copy(audit_src, layer_path / "logs" / "COVERAGE_AUDIT.md")
+                audit_dst = layer_path / "logs" / "COVERAGE_AUDIT.md"
+                _link_or_copy(audit_src, audit_dst)
+                keep_ph_files.add(audit_dst)
 
         # LAYER_SPEC.md (규약 + 충돌해소 + 재사용 작성 템플릿)
         spec_lines = [
@@ -4468,7 +4834,9 @@ def write_prompt_hierarchy_directory(
             "```",
             "",
         ]
-        (layer_path / "LAYER_SPEC.md").write_text("\n".join(spec_lines), encoding="utf-8")
+        spec_path = layer_path / "LAYER_SPEC.md"
+        _write_text_atomic_if_changed(spec_path, "\n".join(spec_lines))
+        keep_ph_files.add(spec_path)
 
         # LAYER_INDEX.md (해당 계층 전 저장소 통합 목록 + 레이어 내 실물 사본 링크)
         idx_lines = [
@@ -4527,7 +4895,9 @@ def write_prompt_hierarchy_directory(
                     f"[`{_escape_md_table(rel_placed)}`]({_to_file_uri(placed_path)}) | {it.modified_at} |"
                 )
         idx_lines.append("")
-        (layer_path / "LAYER_INDEX.md").write_text("\n".join(idx_lines), encoding="utf-8")
+        layer_idx_path = layer_path / "LAYER_INDEX.md"
+        _write_text_atomic_if_changed(layer_idx_path, "\n".join(idx_lines), ignore_timestamp_line=True)
+        keep_ph_files.add(layer_idx_path)
 
         stat_str = f"{len(layer_items):,}개"
         if lk == "L3-intent-prompts":
@@ -4540,7 +4910,10 @@ def write_prompt_hierarchy_directory(
         )
 
     readme_lines.append("")
-    (ph_dir / "README.md").write_text("\n".join(readme_lines), encoding="utf-8")
+    ph_readme_path = ph_dir / "README.md"
+    _write_text_atomic_if_changed(ph_readme_path, "\n".join(readme_lines), ignore_timestamp_line=True)
+    keep_ph_files.add(ph_readme_path)
+    _prune_stale_tree(ph_dir, keep_ph_files)
     return ph_dir
 
 
@@ -4594,11 +4967,11 @@ def write_prompt_hierarchy_markdown(
     for author, title, url, summary in HIERARCHY_REFERENCES:
         lines.append(f"| **{author}** | [{title}]({url}) | {summary} |")
 
-    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    _write_text_atomic_if_changed(out_path, "\n".join(lines) + "\n", ignore_timestamp_line=True)
     return out_path
 
 
-def generate_coverage_audit_markdown(  # ---- 20
+def generate_coverage_audit_markdown(  # ---- 18
     target_dir: Path,
     workspace_root: Path,
     items: list[CollectedItem],
@@ -4609,6 +4982,8 @@ def generate_coverage_audit_markdown(  # ---- 20
     include_global: bool = True,
     redaction_stats: dict[str, int] | None = None,
     trajectory_stats: tuple[int, int] = (0, 0),
+    collected_sources: set[Path] | None = None,
+    preserve_if_unchanged: bool = False,
 ) -> tuple[Path, list[str]]:
     """
     역할:
@@ -4617,7 +4992,15 @@ def generate_coverage_audit_markdown(  # ---- 20
     """
     now_str = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
     audit_path = target_dir / "COVERAGE_AUDIT.md"
-    collected_resolved = {Path(it.source_path).expanduser().resolve() for it in items if it.source_path}
+    collected_resolved_nfc: set[str] = set()
+    for it in items:
+        if it.source_path:
+            with contextlib.suppress(OSError, RuntimeError):
+                collected_resolved_nfc.add(_nfc(str(Path(it.source_path).expanduser().resolve())))
+    if collected_sources:
+        for src in collected_sources:
+            with contextlib.suppress(OSError, RuntimeError):
+                collected_resolved_nfc.add(_nfc(str(src.resolve())))
     doc_exts = {".md", ".markdown", ".adoc", ".rst", ".org"}
 
     unclassified_docs: list[str] = []
@@ -4635,8 +5018,15 @@ def generate_coverage_audit_markdown(  # ---- 20
             rpath = Path(root_dir)
             in_sample = "sample" in rpath.relative_to(scan_root).parts
             kept_dirs = []
-            for d in dirnames:
-                if d in EXCLUDED_DIR_NAMES or d == "worktrees" or d.endswith("-wt") or d.startswith("cmake-build-"):
+            for d in sorted(dirnames, key=lambda s: (_nfc(s), s)):
+                if (
+                    d in EXCLUDED_DIR_NAMES
+                    or d == "worktrees"
+                    or d.endswith("-wt")
+                    or d.startswith("cmake-build-")
+                    or d.lower().endswith(".bak")
+                    or ".bak." in d.lower()
+                ):
                     continue
                 if d in EXTERNAL_NOISE_DIRS or d in {"content_data", "local"} or (in_sample and d == "pages"):
                     excluded_noise_docs += 1
@@ -4644,7 +5034,7 @@ def generate_coverage_audit_markdown(  # ---- 20
                 kept_dirs.append(d)
             dirnames[:] = kept_dirs
 
-            for fname in filenames:
+            for fname in sorted(filenames, key=lambda s: (_nfc(s), s)):
                 fpath = rpath / fname
                 if fpath.is_symlink():
                     continue
@@ -4658,9 +5048,9 @@ def generate_coverage_audit_markdown(  # ---- 20
                     resolved = fpath.resolve()
                     if resolved.stat().st_size == 0:
                         continue
-                except OSError:
+                except (OSError, RuntimeError):
                     continue
-                if resolved not in collected_resolved:
+                if _nfc(str(resolved)) not in collected_resolved_nfc:
                     try:
                         rel_disp = _nfc(fpath.relative_to(scan_root).as_posix())
                     except ValueError:
@@ -4755,7 +5145,24 @@ def generate_coverage_audit_markdown(  # ---- 20
             lines.append(f"- `{u}`")
         lines.append("")
 
-    audit_path.write_text("\n".join(lines), encoding="utf-8")
+    new_audit_content = "\n".join(lines)
+    if preserve_if_unchanged and audit_path.is_file() and not audit_path.is_symlink():
+        try:
+            existing_audit = audit_path.read_text(encoding="utf-8")
+            norm_old = AUDIT_BASELINE_ROW_RE.sub(
+                r"\1<PREV>\2<DELTA>\3",
+                GENERATED_TS_LINE_RE.sub(r"\1<TS>\2", existing_audit, count=1),
+            )
+            norm_new = AUDIT_BASELINE_ROW_RE.sub(
+                r"\1<PREV>\2<DELTA>\3",
+                GENERATED_TS_LINE_RE.sub(r"\1<TS>\2", new_audit_content, count=1),
+            )
+            if norm_old == norm_new:
+                return audit_path, warnings
+        except OSError:
+            pass
+
+    _write_text_atomic_if_changed(audit_path, new_audit_content, ignore_timestamp_line=True)
     return audit_path, warnings
 
 
@@ -4858,7 +5265,7 @@ def send_macos_notification(title: str, message: str) -> None:
 
 def install_launchd_agent(
     interval_seconds: int = 10800, git_push: bool = False, notify: bool = False
-) -> Path:  # ---- 22
+) -> Path:  # ---- 19
     """
     역할:
         macOS 사용자 LaunchAgent(`~/Library/LaunchAgents/com.coralstay.central-docs.plist`)를 생성하고
@@ -5134,7 +5541,7 @@ def generate_index_markdown(
             )
         lines.append("")
 
-    index_path.write_text("\n".join(lines), encoding="utf-8")
+    _write_text_atomic_if_changed(index_path, "\n".join(lines), ignore_timestamp_line=True)
 
     readme_lines: list[str] = [
         "# 🗂️ central-docs — 소프트웨어 엔지니어링 · 의사결정 · 프롬프트 중앙 아카이브",
@@ -5184,12 +5591,12 @@ def generate_index_markdown(
         "- **라이선스**: [`AGPL-3.0-only`](./LICENSE)",
         "",
     ])
-    (target_dir / "README.md").write_text("\n".join(readme_lines), encoding="utf-8")
+    _write_text_atomic_if_changed(target_dir / "README.md", "\n".join(readme_lines), ignore_timestamp_line=True)
 
     src_license = Path(__file__).resolve().parent / "LICENSE"
     dst_license = target_dir / "LICENSE"
     if src_license.is_file() and not dst_license.is_file():
-        shutil.copy2(src_license, dst_license)
+        _copy_file_atomic_if_changed(src_license, dst_license)
 
     return index_path
 
@@ -5213,7 +5620,7 @@ def _validate_target_dir(workspace_root: Path, target_dir: Path) -> None:
     tg_res = target_dir.resolve()
     home_res = Path.home().resolve()
 
-    if tg_res in {ws_res, home_res, Path("/")}:  # ---- 10
+    if tg_res in {ws_res, home_res, Path("/")}:  # ---- 20
         raise ValueError(f"안전 가드레일: 타겟 폴더('{tg_res}')는 워크스페이스나 홈/루트 디렉터리 자체일 수 없습니다.")
     if ws_res.is_relative_to(tg_res):
         raise ValueError(f"안전 가드레일: 타겟 폴더('{tg_res}')가 워크스페이스('{ws_res}')의 상위 폴더일 수 없습니다.")
@@ -5221,59 +5628,127 @@ def _validate_target_dir(workspace_root: Path, target_dir: Path) -> None:
         raise ValueError(f"안전 가드레일: 타겟 폴더('{tg_res}')는 워크스페이스('{ws_res}') 외부(형제 경로 등)에 위치해야 합니다.")
 
 
-def _clean_previous_managed_files(target_dir: Path, manifest_path: Path, clean_all: bool) -> None:
+def _clean_previous_managed_files(
+    target_dir: Path,
+    manifest_path: Path,
+    clean_all: bool,
+    keep_flat_names: set[str] | None = None,
+    keep_top_names: set[str] | None = None,
+    prev_managed_flat_names: set[str] | None = None,
+    include_global: bool = True,
+) -> None:
     """
     역할:
-        새로운 수집을 시작하기 전에 이전 실행에서 생성되었던 관리 대상 파일들을 정리합니다.
-        `MANIFEST.json`이 유실된 경우에도 `{category}__*` 패턴의 고아 파일들을 안전하게 정리합니다.
+        수집 전 전체 정리(레거시 단독 호출) 또는 수집 후 잔여 관리 파일 정리를 수행합니다.
+        `keep_flat_names`가 주어지면 이번 실행의 활성 산출물은 보존(불필요한 삭제·재기록 방지)하고
+        더 이상 수집되지 않는 이전 평탄 파일·고아 `{category}__*` 파일·임시 파일·깨진 심볼릭 링크만 정리합니다.
     매개변수:
-        target_dir (Path)   : 중앙 수집 폴더 경로
-        manifest_path (Path): 이전 `MANIFEST.json` 파일 경로
-        clean_all (bool)    : True이면 폴더 내 모든 파일을 삭제하고, False이면 관리 대상 파일만 삭제
+        target_dir (Path)                   : 중앙 수집 폴더 경로
+        manifest_path (Path)                : 이전 `MANIFEST.json` 파일 경로
+        clean_all (bool)                    : True이면 보호 목록 외 미관리 파일도 함께 삭제
+        keep_flat_names (set[str] | None)   : 보존할 활성 평탄 파일명 집합 (None이면 레거시 사전 정리)
+        keep_top_names (set[str] | None)    : 보존할 최상위 관리 항목명 집합
+        prev_managed_flat_names (set[str] | None): 직전 MANIFEST에서 읽어 둔 이전 평탄 파일명 집합
+        include_global (bool)               : False이면 `prompts/`, `trajectories/` 잔여 폴더를 정리
     반환값:
         None
     """
-    for managed_dir in ("by-repo", "prompt-hierarchy", "prompts", "trajectories"):
-        mdir = target_dir / managed_dir
-        if mdir.is_dir():
-            shutil.rmtree(mdir)
-    ref_dir = target_dir / "references"
-    if ref_dir.is_dir():
-        for ref_managed in ("README.md", "chip-huyen-ai-engineering.md", "prompt-hierarchy-papers.md", "verified-library-catalog.md"):
-            rf = ref_dir / ref_managed
-            if rf.is_file():
-                rf.unlink()
-    for managed_md in ("README.md", "DECISIONS_INDEX.md", "PROMPT_HIERARCHY.md", "COVERAGE_AUDIT.md"):
-        mf = target_dir / managed_md
-        if mf.is_file():
-            mf.unlink()
+    prefixes = tuple(f"{cat}__" for cat in CATEGORY_META)  # ---- 21
 
-    if clean_all:
-        for existing in target_dir.iterdir():
-            if existing.name in {".git", ".gitignore", "LICENSE", "references"}:
-                continue
-            if existing.is_file():
-                existing.unlink()
-            elif existing.is_dir():
-                shutil.rmtree(existing)
-        return
+    if keep_flat_names is None:
+        for managed_dir in ("by-repo", "prompt-hierarchy", "prompts", "trajectories"):
+            mdir = target_dir / managed_dir
+            if mdir.is_symlink() or mdir.is_file():
+                mdir.unlink()
+            elif mdir.is_dir():
+                shutil.rmtree(mdir)
+        ref_dir = target_dir / "references"
+        if ref_dir.is_dir() and not ref_dir.is_symlink():
+            for ref_managed in ("README.md", "chip-huyen-ai-engineering.md", "prompt-hierarchy-papers.md", "verified-library-catalog.md"):
+                rf = ref_dir / ref_managed
+                if rf.is_symlink() or rf.is_file():
+                    rf.unlink()
+        for managed_md in ("README.md", "DECISIONS_INDEX.md", "PROMPT_HIERARCHY.md", "COVERAGE_AUDIT.md"):
+            mf = target_dir / managed_md
+            if mf.is_symlink() or mf.is_file():
+                mf.unlink()
 
-    if manifest_path.is_file():
-        with contextlib.suppress(OSError, json.JSONDecodeError, ValueError, TypeError, AttributeError):
-            prev_data = json.loads(manifest_path.read_text(encoding="utf-8"))
-            for prev_item in prev_data.get("items", []):
-                old_file = target_dir / prev_item.get("flat_filename", "")
-                if old_file.is_file():
-                    old_file.unlink()
+        if clean_all:
+            for existing in target_dir.iterdir():
+                if existing.name in {".git", ".gitignore", "LICENSE", "references"}:
+                    continue
+                if existing.is_symlink() or existing.is_file():
+                    existing.unlink()
+                elif existing.is_dir():
+                    shutil.rmtree(existing)
             return
 
-    prefixes = tuple(f"{cat}__" for cat in CATEGORY_META)  # ---- 11
-    for existing in target_dir.iterdir():
-        if existing.is_file() and existing.name.startswith(prefixes):
-            existing.unlink()
+        if manifest_path.is_file():
+            with contextlib.suppress(OSError, json.JSONDecodeError, ValueError, TypeError, AttributeError):
+                prev_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+                for prev_item in prev_data.get("items", []):
+                    fname = prev_item.get("flat_filename", "")
+                    if not fname:
+                        continue
+                    old_file = target_dir / fname
+                    if old_file.is_symlink() or old_file.is_file():
+                        old_file.unlink()
+                return
+
+        for existing in target_dir.iterdir():
+            if (existing.is_symlink() or existing.is_file()) and existing.name.startswith(prefixes):
+                existing.unlink()
+        return
+
+    # 수집 후 비활성 잔여물만 선별 정리 (동일 내용 파일 보존)
+    if not include_global:
+        for gdir_name in ("prompts", "trajectories"):
+            gdir = target_dir / gdir_name
+            if gdir.is_symlink() or gdir.is_file():
+                with contextlib.suppress(OSError):
+                    gdir.unlink()
+            elif gdir.is_dir():
+                with contextlib.suppress(OSError):
+                    shutil.rmtree(gdir)
+
+    active_flat_nfc = {_nfc(fn) for fn in keep_flat_names}
+    prev_flat_nfc = {_nfc(fn) for fn in (prev_managed_flat_names or set())}
+    protected_top = {
+        ".git", ".gitignore", "LICENSE", "references",
+        "INDEX.md", "README.md", "MANIFEST.json",
+        "DECISIONS_INDEX.md", "PROMPT_HIERARCHY.md", "COVERAGE_AUDIT.md",
+        "by-repo", "prompt-hierarchy",
+    } | ({_nfc(n) for n in keep_top_names} if keep_top_names else set())
+    if include_global:
+        protected_top |= {"prompts", "trajectories"}
+
+    for existing in list(target_dir.iterdir()):
+        ename_nfc = _nfc(existing.name)
+        if existing.name.startswith(".cdc_tmp_") and existing.name.endswith(".tmp"):
+            with contextlib.suppress(OSError):
+                existing.unlink()
+            continue
+
+        if clean_all:
+            if ename_nfc in protected_top or ename_nfc in active_flat_nfc:
+                continue
+            with contextlib.suppress(OSError):
+                if existing.is_symlink() or existing.is_file():
+                    existing.unlink()
+                elif existing.is_dir():
+                    shutil.rmtree(existing)
+            continue
+
+        if ename_nfc in active_flat_nfc:
+            continue
+        if (existing.is_symlink() or existing.is_file()) and (
+            ename_nfc in prev_flat_nfc or ename_nfc.startswith(prefixes)
+        ):
+            with contextlib.suppress(OSError):
+                existing.unlink()
 
 
-def collect_all(  # ---- 12
+def collect_all(  # ---- 22
     workspace_root: Path,
     target_dir: Path,
     include_global: bool = True,
@@ -5300,20 +5775,36 @@ def collect_all(  # ---- 12
     """
     _validate_target_dir(workspace_root, target_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
+    for managed_dir_name in ("by-repo", "prompt-hierarchy", "prompts", "trajectories", "references"):
+        mdir = target_dir / managed_dir_name
+        if mdir.is_symlink() or mdir.is_file():
+            with contextlib.suppress(OSError):
+                mdir.unlink()
+
     manifest_path = target_dir / "MANIFEST.json"
     custom_rules = load_custom_redaction_rules() if sanitize else []
     redaction_stats: dict[str, int] = {}
+    prev_m: dict[str, object] | None = None
     prev_stats: dict[str, int] = {}
-    if not clean_all and manifest_path.is_file():
+    prev_managed_flat_names: set[str] = set()
+    if manifest_path.is_file() and not manifest_path.is_symlink():
         try:
-            prev_m = json.loads(manifest_path.read_text(encoding="utf-8"))
-            prev_stats = {
-                "total_count": int(prev_m.get("total_count", 0)),
-                "extracted_prompt_count": int(prev_m.get("extracted_prompt_count", 0)),
-                "decision_digest_count": int(prev_m.get("decision_digest_count", 0)),
-            }
+            loaded_m = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(loaded_m, dict):
+                prev_m = loaded_m
+                for prev_item in loaded_m.get("items", []):
+                    if isinstance(prev_item, dict) and prev_item.get("flat_filename"):
+                        prev_managed_flat_names.add(str(prev_item["flat_filename"]))
+                if not clean_all:
+                    prev_stats = {
+                        "total_count": int(loaded_m.get("total_count", 0)),
+                        "extracted_prompt_count": int(loaded_m.get("extracted_prompt_count", 0)),
+                        "decision_digest_count": int(loaded_m.get("decision_digest_count", 0)),
+                    }
         except (OSError, json.JSONDecodeError, ValueError, TypeError, AttributeError):
+            prev_m = None
             prev_stats = {}
+
     existing_prompts: list[PromptRecord] = (
         load_existing_prompt_records(target_dir / "prompt__EXTRACTED__ALL_PROMPTS_DATASET.jsonl")
         if (include_global and not clean_all)
@@ -5324,11 +5815,11 @@ def collect_all(  # ---- 12
         if (include_global and not clean_all)
         else {}
     )
-    _clean_previous_managed_files(target_dir, manifest_path, clean_all=clean_all)
 
     raw_candidates = scan_workspace(workspace_root, include_tasks=include_tasks)
     if include_global:
         raw_candidates.extend(scan_global_ai_dirs())
+    raw_candidates.sort(key=lambda item: (item[4], _nfc(item[5]), _nfc(str(item[0]))))
 
     seen_sources: set[Path] = set()
     used_flat_names: set[str] = set()
@@ -5345,34 +5836,49 @@ def collect_all(  # ---- 12
 
         if stat.st_size == 0:
             continue
-        seen_sources.add(resolved)
 
         safe_disp_rel = _mask_home_username(_nfc(display_rel_path)) if sanitize else _nfc(display_rel_path)
         flat_name = build_flat_filename(category, origin_scope, safe_disp_rel)
         if flat_name in used_flat_names:
-            short_hash = hashlib.sha1(str(resolved).encode("utf-8")).hexdigest()[:6]
             ext = Path(flat_name).suffix
             stem = flat_name[: len(flat_name) - len(ext)] if ext else flat_name
-            suffix = f"__{short_hash}{ext}"
-            max_stem_bytes = MAX_FLAT_FILENAME_BYTES - len(suffix.encode("utf-8"))
-            safe_stem = stem.encode("utf-8")[:max_stem_bytes].decode("utf-8", errors="ignore").rstrip("_- ")
-            flat_name = f"{safe_stem}{suffix}"
-        used_flat_names.add(flat_name)
+            max_ext_bytes = max(0, MAX_FLAT_FILENAME_BYTES - 24)
+            safe_ext = ext if len(ext.encode("utf-8")) <= max_ext_bytes else ""
+            attempt = 0
+            while flat_name in used_flat_names:
+                hash_input = (
+                    f"{origin_scope}:{safe_disp_rel}"
+                    if attempt == 0
+                    else f"{origin_scope}:{safe_disp_rel}:{resolved.name}:{attempt}"
+                )
+                short_hash = hashlib.sha1(hash_input.encode("utf-8")).hexdigest()[:6]
+                suffix = f"__{short_hash}{safe_ext}"
+                max_stem_bytes = max(0, MAX_FLAT_FILENAME_BYTES - len(suffix.encode("utf-8")))
+                safe_stem = stem.encode("utf-8")[:max_stem_bytes].decode("utf-8", errors="ignore").rstrip("_- ")
+                flat_name = f"{safe_stem}{suffix}"
+                attempt += 1
 
         dest_path = target_dir / flat_name
-        if resolved != dest_path.resolve():
-            if sanitize:
-                sanitize_collected_file(
-                    resolved,
-                    dest_path,
-                    custom_rules=custom_rules,
-                    stats=redaction_stats,
-                    is_self_script=(subcategory == "collector-script"),
-                )
-            else:
-                shutil.copy2(resolved, dest_path)
+        try:
+            if resolved != dest_path.resolve():
+                if sanitize:
+                    sanitize_collected_file(
+                        resolved,
+                        dest_path,
+                        custom_rules=custom_rules,
+                        stats=redaction_stats,
+                        is_self_script=(subcategory == "collector-script"),
+                    )
+                else:
+                    _copy_file_atomic_if_changed(resolved, dest_path)
 
-        dest_stat = dest_path.stat()
+            dest_stat = dest_path.stat()
+            dest_sha = compute_sha256(dest_path)
+        except OSError:
+            continue
+
+        seen_sources.add(resolved)
+        used_flat_names.add(flat_name)
         safe_src_str = _mask_home_username(_nfc(str(resolved))) if sanitize else _nfc(str(resolved))
         safe_proj_str = _mask_home_username(_nfc(project)) if sanitize else _nfc(project)
 
@@ -5388,7 +5894,7 @@ def collect_all(  # ---- 12
                 extension=resolved.suffix.lower(),
                 size_bytes=dest_stat.st_size,
                 modified_at=datetime.fromtimestamp(stat.st_mtime, tz=UTC).astimezone().strftime("%Y-%m-%d %H:%M"),
-                sha256=compute_sha256(dest_path),
+                sha256=dest_sha,
                 hierarchy_layer=classify_hierarchy_layer(category, subcategory, safe_disp_rel),
             )
         )
@@ -5403,12 +5909,16 @@ def collect_all(  # ---- 12
             )
         )
         live_prompts = extract_all_prompt_records()
-        prompt_records = extract_all_prompt_records(existing_records=existing_prompts)
         if sanitize:
-            for rec in prompt_records:
+            for rec in live_prompts:
                 rec.prompt_text = sanitize_public_text(rec.prompt_text, custom_rules=custom_rules, stats=redaction_stats)
                 rec.project = _mask_home_username(rec.project)
                 rec.source_path = _mask_home_username(rec.source_path)
+            for rec in existing_prompts:
+                rec.prompt_text = sanitize_public_text(rec.prompt_text, custom_rules=custom_rules, stats=redaction_stats)
+                rec.project = _mask_home_username(rec.project)
+                rec.source_path = _mask_home_username(rec.source_path)
+        prompt_records = _merge_prompt_records(live_prompts, existing_prompts)
         preserved_prompt_count = max(0, len(prompt_records) - len(live_prompts))
         collected_items.extend(write_extracted_prompt_archives(target_dir, prompt_records))
         write_public_prompts_showcase(target_dir, prompt_records)
@@ -5419,7 +5929,7 @@ def collect_all(  # ---- 12
 
     # 카테고리 우선순위 -> 프로젝트 -> 상대경로 순 정렬
     cat_order = {k: idx for idx, k in enumerate(CATEGORY_META.keys())}
-    collected_items.sort(key=lambda x: (cat_order.get(x.category, 99), x.project, x.display_rel_path))
+    collected_items.sort(key=lambda x: (cat_order.get(x.category, 99), x.project, x.display_rel_path, x.flat_filename))
 
     # 워크스페이스 Git 저장소 커밋 이력 추출 (수동 + AI 커밋)
     commits_by_repo = extract_git_commit_logs(workspace_root)
@@ -5436,13 +5946,34 @@ def collect_all(  # ---- 12
     repo_trajectories: dict[str, list[dict[str, object]]] = {}
     trajectory_stats: tuple[int, int] = (0, 0)
     if include_global:
-        trajectory_sessions = extract_all_trajectory_events(existing_sessions=existing_trajectories)
+        live_trajectories = extract_all_trajectory_events()
         if sanitize:
-            for ev_list in trajectory_sessions.values():
+            for ev_list in live_trajectories.values():
                 for ev in ev_list:
                     ev.content = sanitize_public_text(ev.content, custom_rules=custom_rules, stats=redaction_stats)
                     ev.project = _mask_home_username(ev.project)
                     ev.source_path = _mask_home_username(ev.source_path)
+            for ev_list in existing_trajectories.values():
+                for ev in ev_list:
+                    ev.content = sanitize_public_text(ev.content, custom_rules=custom_rules, stats=redaction_stats)
+                    ev.project = _mask_home_username(ev.project)
+                    ev.source_path = _mask_home_username(ev.source_path)
+        trajectory_sessions = dict(live_trajectories)
+        for sid, old_evs in existing_trajectories.items():
+            if not old_evs:
+                continue
+            if sid not in trajectory_sessions:
+                trajectory_sessions[sid] = old_evs
+            elif len(old_evs) > len(trajectory_sessions[sid]):
+                merged_evs: dict[tuple[int, str, str, str, str], TrajectoryEvent] = {}
+                for ev in old_evs:
+                    merged_evs[(ev.step_index, ev.role, ev.tool_name, ev.timestamp_iso, ev.content)] = ev
+                for ev in trajectory_sessions[sid]:
+                    merged_evs[(ev.step_index, ev.role, ev.tool_name, ev.timestamp_iso, ev.content)] = ev
+                trajectory_sessions[sid] = sorted(
+                    merged_evs.values(),
+                    key=lambda e: (e.sort_ts, e.step_index, e.role, e.tool_name),
+                )
         known_repos_for_traj = {
             it.project
             for it in collected_items
@@ -5455,6 +5986,39 @@ def collect_all(  # ---- 12
             len(trajectory_sessions),
             sum(len(v) for v in trajectory_sessions.values()),
         )
+
+    # 스냅샷 본문(시각·감사경고 제외) 사전 조립 -> 이전 스냅샷과 동일 시 COVERAGE_AUDIT 기준선·시각 보존
+    decision_digest_count = sum(1 for i in collected_items if i.subcategory in DECISION_DIGEST_SUBCATS)
+    total_commits = sum(len(v) for v in commits_by_repo.values())
+    ws_disp = _mask_home_username(str(workspace_root)) if sanitize else str(workspace_root)
+    tg_disp = _mask_home_username(str(target_dir)) if sanitize else str(target_dir)
+    manifest_core: dict[str, object] = {
+        "workspace_root": ws_disp,
+        "target_dir": tg_disp,
+        "total_count": len(collected_items),
+        "decision_digest_count": decision_digest_count,
+        "extracted_prompt_count": len(prompt_records),
+        "preserved_prompt_count": preserved_prompt_count,
+        "trajectory_session_count": trajectory_stats[0],
+        "trajectory_event_count": trajectory_stats[1],
+        "git_commit_count": total_commits,
+        "redaction_stats": redaction_stats if sanitize else {},
+        "counts_by_category": {
+            cat: sum(1 for i in collected_items if i.category == cat)
+            for cat in CATEGORY_META
+        },
+        "counts_by_hierarchy": {
+            lk: sum(1 for i in collected_items if i.hierarchy_layer == lk)
+            for lk in HIERARCHY_LAYER_META
+        },
+        "items": [asdict(i) for i in collected_items],
+    }
+    prev_core = (
+        {k: v for k, v in prev_m.items() if k not in {"generated_at", "audit_warnings"}}
+        if prev_m is not None
+        else None
+    )
+    base_snapshot_unchanged = prev_core == manifest_core
 
     # 저장소별 L0~L4 디렉터리(by-repo/), 완전성 감사, 레퍼런스, 통합 L0~L4 디렉터리(prompt-hierarchy/) 생성
     write_by_repo_structure_and_decisions_index(
@@ -5476,6 +6040,8 @@ def collect_all(  # ---- 12
         include_global=include_global,
         redaction_stats=redaction_stats if sanitize else None,
         trajectory_stats=trajectory_stats,
+        collected_sources=seen_sources,
+        preserve_if_unchanged=base_snapshot_unchanged,
     )
     write_references_directory(target_dir, workspace_root=workspace_root)
     write_prompt_hierarchy_directory(target_dir, collected_items, prompt_records, commits_by_repo)
@@ -5490,34 +6056,37 @@ def collect_all(  # ---- 12
         include_global=include_global,
         trajectory_stats=trajectory_stats,
     )
-    decision_digest_count = sum(1 for i in collected_items if i.subcategory in DECISION_DIGEST_SUBCATS)
-    total_commits = sum(len(v) for v in commits_by_repo.values())
-    ws_disp = _mask_home_username(str(workspace_root)) if sanitize else str(workspace_root)
-    tg_disp = _mask_home_username(str(target_dir)) if sanitize else str(target_dir)
-    manifest_data = {
+    manifest_data: dict[str, object] = {
         "generated_at": datetime.now().astimezone().isoformat(),
-        "workspace_root": ws_disp,
-        "target_dir": tg_disp,
-        "total_count": len(collected_items),
-        "decision_digest_count": decision_digest_count,
-        "extracted_prompt_count": len(prompt_records),
-        "preserved_prompt_count": preserved_prompt_count,
-        "trajectory_session_count": trajectory_stats[0],
-        "trajectory_event_count": trajectory_stats[1],
-        "git_commit_count": total_commits,
-        "redaction_stats": redaction_stats if sanitize else {},
-        "counts_by_category": {
-            cat: sum(1 for i in collected_items if i.category == cat)
-            for cat in CATEGORY_META
-        },
-        "counts_by_hierarchy": {
-            lk: sum(1 for i in collected_items if i.hierarchy_layer == lk)
-            for lk in HIERARCHY_LAYER_META
-        },
+        **manifest_core,
         "audit_warnings": audit_warnings,
-        "items": [asdict(i) for i in collected_items],
     }
-    manifest_path.write_text(json.dumps(manifest_data, ensure_ascii=False, indent=2), encoding="utf-8")
+    prev_without_ts = (
+        {k: v for k, v in prev_m.items() if k != "generated_at"}
+        if prev_m is not None
+        else None
+    )
+    new_without_ts = {k: v for k, v in manifest_data.items() if k != "generated_at"}
+    if not (
+        prev_without_ts == new_without_ts
+        and manifest_path.is_file()
+        and not manifest_path.is_symlink()
+    ):
+        _write_text_atomic_if_changed(
+            manifest_path,
+            json.dumps(manifest_data, ensure_ascii=False, indent=2),
+        )
+
+    # 이전 실행의 비활성 잔여 파일 및 임시 산출물 선별 정리
+    active_flat_names = {it.flat_filename for it in collected_items}
+    _clean_previous_managed_files(
+        target_dir,
+        manifest_path,
+        clean_all=clean_all,
+        keep_flat_names=active_flat_names,
+        prev_managed_flat_names=prev_managed_flat_names,
+        include_global=include_global,
+    )
 
     if git_snapshot or git_push:
         committed = commit_local_git_snapshot(
@@ -5554,21 +6123,31 @@ def run_keyword_search(target_dir: Path, keyword_raw: str) -> None:
         print(f"⚠️ '{manifest_file}' 파일이 없습니다. 먼저 수집을 1회 실행해 주세요.")
         return
 
-    data = json.loads(manifest_file.read_text(encoding="utf-8"))
+    try:
+        data = json.loads(manifest_file.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise TypeError("MANIFEST.json root is not an object")
+    except (OSError, json.JSONDecodeError, ValueError, TypeError):
+        print(f"⚠️ '{manifest_file}' 파일을 읽거나 파싱할 수 없습니다. 수집을 다시 실행해 주세요.")
+        return
+
     keyword = _nfc(keyword_raw).lower()
     matches = [
         it for it in data.get("items", [])
-        if keyword in _nfc(it["flat_filename"]).lower()
-        or keyword in _nfc(it["source_path"]).lower()
-        or keyword in _nfc(it["project"]).lower()
-        or keyword in _nfc(it["category"]).lower()
+        if isinstance(it, dict)
+        and (
+            keyword in _nfc(str(it.get("flat_filename", ""))).lower()
+            or keyword in _nfc(str(it.get("source_path", ""))).lower()
+            or keyword in _nfc(str(it.get("project", ""))).lower()
+            or keyword in _nfc(str(it.get("category", ""))).lower()
+        )
     ]
 
     print(f"🔎 [파일/경로 검색] '{keyword_raw}' 결과: {len(matches)}건")
     for m in matches:
-        print(f"  • [{m['category']}/{m['subcategory']}] {m['flat_filename']}")
-        print(f"    ↳ 프로젝트 : {m['project']}")
-        print(f"    ↳ 원본 경로: {m['source_path']}")
+        print(f"  • [{m.get('category', '-')}/{m.get('subcategory', '-')}] {m.get('flat_filename', '-')}")
+        print(f"    ↳ 프로젝트 : {m.get('project', '-')}")
+        print(f"    ↳ 원본 경로: {m.get('source_path', '-')}")
 
     dataset_file = target_dir / "prompt__EXTRACTED__ALL_PROMPTS_DATASET.jsonl"
     if dataset_file.is_file():
@@ -5643,7 +6222,7 @@ def run_self_tests(verbose: bool = False) -> None:
         res = subprocess.run(cmd, cwd=test_file.parent, check=False)
         raise SystemExit(res.returncode)
 
-    res = subprocess.run(cmd, cwd=test_file.parent, capture_output=True, text=True, check=False)  # ---- 13
+    res = subprocess.run(cmd, cwd=test_file.parent, capture_output=True, text=True, check=False)  # ---- 23
     if res.returncode != 0:
         print("❌ 사전 검증 테스트(test_central_docs_collector.py) 실패! 수집을 중단합니다:\n")
         print(res.stderr or res.stdout)
@@ -5762,7 +6341,7 @@ def main() -> None:
     반환값:
         None
     """
-    args = build_arg_parser().parse_args()  # ---- 14
+    args = build_arg_parser().parse_args()  # ---- 24
 
     if args.test:
         run_self_tests(verbose=True)
@@ -5857,93 +6436,93 @@ if __name__ == "__main__":  # pragma: no cover
 #   설명: is_secret_or_blocked()가 함께 시크릿 유출을 막는 불변식이며, 스캐너는 분류 전에 항상 이 검사를 거친다.
 #   관련: test_central_docs_collector.py (test_blocks_secret_and_sensitive_files)
 #   개념: 불변식, 차단 목록(denylist)
-# 2 240바이트 초과 시 해시 접미사
+# 2 공개 대비 다계층 민감정보·법적위험·저작권 정화 규칙
+#   설명: 프롬프트 및 수집 문서를 공개 저장소로 내보낼 때 발생할 수 있는 개인키·API 시크릿·비공개 Google Drive 링크·
+#   설명: 주민등록번호/휴대전화/자격증번호·개인 이메일·사설망 호스트 IP·비속어·로컬 OS 계정명을 수집 사본에서만 정화한다.
+#   관련: REDACTION_PATTERNS, PUBLIC_BLOCKED_FILENAMES, sanitize_public_text(), sanitize_collected_file()
+# 3 5계층 프롬프트·컨텍스트 계층구조 정의
+#   설명: Chip Huyen(AI Engineering, 2025) 및 Wallace(2024)·Packer(2023)·Chen(2025)·Bouzenia(2025)·Mei(2025) 논문에 근거해
+#   설명: 수집 자산을 L0(전역규칙) -> L1(저장소규범/ADR/메모리) -> L2(스킬/훅) -> L3(프롬프트/플랜/태스크) -> L4(실행궤적/커밋)로 분류한다.
+#   관련: HIERARCHY_LAYER_META, HIERARCHY_REFERENCES, classify_hierarchy_layer()
+# 4 레퍼런스 라이브러리 및 통합 프롬프트 계층 디렉터리
+#   설명: Chip Huyen 공식 저서·GitHub·블로그·도구 링크와 핵심 논문을 references/에 자동 생성(커스텀 파일 보존)하고,
+#   설명: prompt-hierarchy/00-L0..04-L4/ 아래 계층 규약·템플릿(LAYER_SPEC.md)과 전수 목록(LAYER_INDEX.md)을 영구 저장한다.
+#   관련: CHIP_HUYEN_REFERENCES, HIERARCHY_LAYER_SPECS, write_references_directory(), write_prompt_hierarchy_directory()
+# 5 로컬 비공개 치환 사전 분리
+#   설명: 제3자 실명이나 타겟 기업명 문자열을 공개 저장소 코드(central-docs-collector.py) 안에 직접 적으면 코드 자체가
+#   설명: 민감 문자열을 노출하게 되므로, git 외부 비공개 경로(~/.config/coralstay/central-docs-redaction.json)에서 읽는다.
+#   관련: REDACTION_CONFIG_PATH, load_custom_redaction_rules()
+# 6 240바이트 초과 시 해시 접미사
 #   설명: macOS APFS 파일명 255B 제한 때문에 UTF-8 기준 240B를 넘으면 `~{sha1 앞 8자리}{확장자}`를 붙여 잘라 낸다.
 #   설명: 해시 입력에 origin_scope를 넣어 서로 다른 출처의 같은 상대 경로가 같은 이름으로 합쳐지지 않게 한다.
 #   개념: 결정적 이름(deterministic naming), UTF-8 바이트 절단
-# 3 외부·노이즈 폴더 제외
+# 7 외부·노이즈 폴더 제외
 #   설명: 외부 레퍼런스/서적 예제 폴더, Git worktree 복제본, OCR 페이지 출력 덤프 및 외부 크롤링 데이터는
 #   설명: 엔지니어링 의사결정과 무관하므로 분류 단계에서 제외한다(원문 주석: "외부 레퍼런스/서적 예제 폴더, Git worktree
 #   설명: 복제본, OCR 페이지 출력 덤프 및 외부 크롤링 데이터 제외").
-#   관련: EXTERNAL_NOISE_DIRS, scan_workspace()의 가지치기(노트 5)
-# 4 형제 워크스페이스 자동 포함
+#   관련: EXTERNAL_NOISE_DIRS, scan_workspace()의 가지치기(노트 9)
+# 8 형제 워크스페이스 자동 포함
 #   설명: 기본 워크스페이스(~/githubs)를 스캔할 때만 형제 폴더 github-gardenning도 함께 스캔하고, 그 결과의 프로젝트명은
 #   설명: 접두사 github-gardenning으로 고정한다. 임의 -w 경로를 줬을 때는 포함하지 않는다.
 #   관련: DEFAULT_WORKSPACE_DIR
-# 5 os.walk 제자리 가지치기
+# 9 os.walk 제자리 가지치기
 #   설명: dirnames를 슬라이스 대입으로 제자리 수정해야 os.walk가 제외 폴더로 내려가지 않는다.
 #   설명: 새 리스트를 대입하면 가지치기가 적용되지 않는다. 대규모 워크스페이스 순회 성능의 핵심이다.
 #   개념: 가지치기(pruning), 제자리 변경
-# 6 붙여넣기 축약본 제외
+# 10 Append-only 프롬프트 영구 보존
+#   설명: Claude Code(기본 30일)나 Cursor가 오래된 원본 트랜스크립트를 자동 삭제하더라도 직전 ALL_PROMPTS_DATASET.jsonl을
+#   설명: 선로드해 합집합 병합함으로써 이미 수집된 사용자 프롬프트가 재수집 시 증발하지 않게 보호한다.
+#   관련: load_existing_prompt_records(), extract_all_prompt_records(), _merge_prompt_records()
+# 11 붙여넣기 축약본 제외
 #   설명: history.jsonl의 `[Pasted text #1 +N lines]` 축약본이 트랜스크립트 원문과 같은 시점(120초 이내)에 이미 존재하면
 #   설명: 제외한다. 전문이 보존된 쪽만 남기려는 것이다.
 #   관련: extract_all_prompt_records() docstring의 동작 흐름 1)
-# 7 중복 제거 시간창
+# 12 중복 제거 시간창
 #   설명: 동일 채널은 1초 이내, 서로 다른 채널은 300초 이내의 동일 프롬프트만 중복으로 본다. 이렇게 해야 같은 지시를
 #   설명: 사용자가 일부러 반복한 턴은 남기면서 트랜스크립트·history·hook 로그가 겹쳐 기록한 사본만 걸러 낸다.
 #   개념: 중복 제거(dedup), 시간창(time window)
-# 8 Claude 트랜스크립트 소스
+# 13 Claude 트랜스크립트 소스
 #   설명: ~/.claude/projects/**/*.jsonl과 hooks-logs/transcript_backups가 원문이 보존된 1순위 소스다.
 #   설명: 서브에이전트 로그(subagents, agent-*)는 사람이 입력한 프롬프트가 아니므로 읽지 않는다.
 #   관련: CLAUDE_HOME, INTERNAL_MESSAGE_PREFIXES
-# 9 Antigravity 트랜스크립트 소스
+# 14 Antigravity 트랜스크립트 소스
 #   설명: brain/<대화ID>/.system_generated/logs 아래 transcript_full.jsonl을 우선, 없으면 transcript.jsonl을 읽는다.
 #   설명: history.jsonl의 conversationId -> workspace 매핑으로 프로젝트를 정하고, 없으면 본문의 Active Workspaces 등에서 찾는다.
 #   관련: GEMINI_HOME
-# 10 타겟 폴더 안전 가드레일
-#   설명: 타겟 폴더가 워크스페이스·홈·루트 자체이거나 워크스페이스의 상위 또는 하위면 ValueError로 막는다.
-#   설명: 수집 전 단계에서 기존 파일을 지우므로(_clean_previous_managed_files), 잘못된 경로면 원본 삭제나 재귀 수집이 일어날 수 있다.
-#   개념: 가드레일(guardrail), 불변식
-# 11 MANIFEST 유실 시 고아 파일 정리
-#   설명: MANIFEST.json이 없거나 손상된 경우 `{category}__*` 접두사를 가진 기존 수집본을 지워 재수집 때 쌓이지 않게 한다.
-#   설명: clean_all이 아니면 접두사가 맞는 관리 대상 파일만 지우고 그 밖의 파일은 건드리지 않는다.
-# 12 수집 파이프라인 진입 함수
-#   설명: 타겟 검증 -> 이전 수집본 정리 -> 스캔 -> 평탄화 복사 -> 프롬프트 추출 -> INDEX.md·MANIFEST.json 순서로 진행한다.
-#   관련: 파일 위 [설계 메모]의 실행 흐름도 Step 0~5
-# 13 수집 전 사전 테스트 게이트
-#   설명: 기본 실행은 수집 전에 test_central_docs_collector.py를 조용히 돌리고, 실패하면 수집을 중단하고 같은 종료 코드로 끝낸다.
-#   설명: 분류기나 보안 필터가 깨진 채로 중앙 폴더를 덮어쓰지 않게 하는 안전장치다(--skip-test로 생략 가능).
-#   관련: test_central_docs_collector.py
-# 14 프로그램 진입점
-#   설명: CLI 인자를 해석해 --test(테스트만), -f/--find(키워드 검색), 기본(전체 수집) 중 하나를 수행한다.
-#   관련: build_arg_parser(), collect_all()
 # 15 Codex·Cursor 프롬프트 추출
 #   설명: ~/.codex SQLite(읽기 전용 URI) 및 sessions/*.jsonl, ~/.cursor/projects/*/agent-transcripts/*.jsonl에서
 #   설명: Guardian review·시스템 래퍼를 제외한 사용자 프롬프트를 추출해 통합 시계열/JSONL에 병합한다.
 #   관련: CODEX_HOME, CURSOR_HOME, _read_sqlite_readonly()
-# 16 저장소별 by-repo L0~L4 트리 및 결정사항 통합 인덱스
-#   설명: 평탄 수집본과 별개로 저장소마다 L0~L4 프롬프트·컨텍스트 계층 폴더와 PROMPTS.md·GIT_LOG.md·REPO_SUMMARY.md를 생성하고
-#   설명: 최상위 DECISIONS_INDEX.md 및 PROMPT_HIERARCHY.md에서 ADR·메모리·플랜·규칙·커밋을 한눈에 연결한다.
-#   관련: _resolve_repo_bucket(), DECISION_DIGEST_SUBCATS, LEGACY_PROJECT_ALIASES, HIERARCHY_LAYER_META
-# 17 5계층 프롬프트·컨텍스트 계층구조 정의
-#   설명: Chip Huyen(AI Engineering, 2025) 및 Wallace(2024)·Packer(2023)·Chen(2025)·Bouzenia(2025)·Mei(2025) 논문에 근거해
-#   설명: 수집 자산을 L0(전역규칙) -> L1(저장소규범/ADR/메모리) -> L2(스킬/훅) -> L3(프롬프트/플랜/태스크) -> L4(실행궤적/커밋)로 분류한다.
-#   관련: HIERARCHY_LAYER_META, HIERARCHY_REFERENCES, classify_hierarchy_layer()
-# 18 Append-only 프롬프트 영구 보존
-#   설명: Claude Code(기본 30일)나 Cursor가 오래된 원본 트랜스크립트를 자동 삭제하더라도 직전 ALL_PROMPTS_DATASET.jsonl을
-#   설명: 선로드해 합집합 병합함으로써 이미 수집된 사용자 프롬프트가 재수집 시 증발하지 않게 보호한다.
-#   관련: load_existing_prompt_records(), extract_all_prompt_records()
-# 19 저장소별 Git 커밋 이력 추출
+# 16 저장소별 Git 커밋 이력 추출
 #   설명: 워크스페이스 내 모든 독립 Git 저장소의 커밋 해시·일시·작성자·서명자(%G?/%GS)·트레일러를 읽어
 #   설명: 수동 작업과 AI 작업의 최종 변경 궤적을 L4 GIT_LOG.md에 함께 아카이브한다.
 #   관련: extract_git_commit_logs()
-# 20 완전성 검증 및 단조 증가 불변식 감사
+# 17 저장소별 by-repo L0~L4 트리 및 결정사항 통합 인덱스
+#   설명: 평탄 수집본과 별개로 저장소마다 L0~L4 프롬프트·컨텍스트 계층 폴더와 PROMPTS.md·GIT_LOG.md·REPO_SUMMARY.md를 생성하고
+#   설명: 최상위 DECISIONS_INDEX.md 및 PROMPT_HIERARCHY.md에서 ADR·메모리·플랜·규칙·커밋을 한눈에 연결한다.
+#   관련: _resolve_repo_bucket(), DECISION_DIGEST_SUBCATS, LEGACY_PROJECT_ALIASES, HIERARCHY_LAYER_META
+# 18 완전성 검증 및 단조 증가 불변식 감사
 #   설명: 미분류 문서 0건 여부와 직전 MANIFEST 대비 프롬프트/결정 건수 감소 여부를 매 실행마다 검증해
 #   설명: COVERAGE_AUDIT.md에 기록하고 --notify 지정 시 macOS 알림으로 즉시 경고한다.
 #   관련: generate_coverage_audit_markdown(), send_macos_notification()
-# 21 레퍼런스 라이브러리 및 통합 프롬프트 계층 디렉터리
-#   설명: Chip Huyen 공식 저서·GitHub·블로그·도구 링크와 핵심 논문을 references/에 자동 생성(커스텀 파일 보존)하고,
-#   설명: prompt-hierarchy/00-L0..04-L4/ 아래 계층 규약·템플릿(LAYER_SPEC.md)과 전수 목록(LAYER_INDEX.md)을 영구 저장한다.
-#   관련: CHIP_HUYEN_REFERENCES, HIERARCHY_LAYER_SPECS, write_references_directory(), write_prompt_hierarchy_directory()
-# 22 macOS launchd 자가 설치·관리 및 선택적 원격 백업 push
+# 19 macOS launchd 자가 설치·관리 및 선택적 원격 백업 push
 #   설명: --install-launchd/--uninstall-launchd/--launchd-status로 새 맥북에서도 단일 명령으로 백그라운드 스케줄러를
 #   설명: 재현·관리할 수 있으며, Private origin 원격이 연결된 경우 --git-push로 로컬 스냅샷을 무인 원격 백업할 수 있다.
 #   관련: LAUNCHD_LABEL, LAUNCH_AGENTS_DIR, install_launchd_agent(), uninstall_launchd_agent(), print_launchd_status()
-# 23 공개 대비 다계층 민감정보·법적위험·저작권 정화 규칙
-#   설명: 프롬프트 및 수집 문서를 공개 저장소로 내보낼 때 발생할 수 있는 개인키·API 시크릿·비공개 Google Drive 링크·
-#   설명: 주민등록번호/휴대전화/자격증번호·개인 이메일·사설망 호스트 IP·비속어·로컬 OS 계정명을 수집 사본에서만 정화한다.
-#   관련: REDACTION_PATTERNS, PUBLIC_BLOCKED_FILENAMES, sanitize_public_text(), sanitize_collected_file()
-# 24 로컬 비공개 치환 사전 분리
-#   설명: 제3자 실명이나 타겟 기업명 문자열을 공개 저장소 코드(central-docs-collector.py) 안에 직접 적으면 코드 자체가
-#   설명: 민감 문자열을 노출하게 되므로, git 외부 비공개 경로(~/.config/coralstay/central-docs-redaction.json)에서 읽는다.
-#   관련: REDACTION_CONFIG_PATH, load_custom_redaction_rules()
+# 20 타겟 폴더 안전 가드레일
+#   설명: 타겟 폴더가 워크스페이스·홈·루트 자체이거나 워크스페이스의 상위 또는 하위면 ValueError로 막는다.
+#   설명: 관리 파일 정리(_clean_previous_managed_files)가 잘못된 경로에 적용되면 원본 삭제나 재귀 수집이 일어날 수 있다.
+#   개념: 가드레일(guardrail), 불변식
+# 21 MANIFEST 유실 시 고아 파일 정리
+#   설명: MANIFEST.json이 없거나 손상된 경우에도 `{category}__*` 접두사를 가진 비활성 수집본을 지워 재수집 때 쌓이지 않게 한다.
+#   설명: clean_all이 아니면 접두사가 맞는 비활성 관리 파일만 지우고 그 밖의 파일은 건드리지 않는다.
+# 22 수집 파이프라인 진입 함수
+#   설명: 타겟 검증 -> 스캔 -> 원자적 평탄화 동기화 -> 프롬프트·궤적 추출 -> 인덱스·매니페스트 기록 -> 비활성 잔여물 정리 순서로 진행한다.
+#   관련: 파일 위 실행 흐름도 Step 0~5
+# 23 수집 전 사전 테스트 게이트
+#   설명: 기본 실행은 수집 전에 test_central_docs_collector.py를 조용히 돌리고, 실패하면 수집을 중단하고 같은 종료 코드로 끝낸다.
+#   설명: 분류기나 보안 필터가 깨진 채로 중앙 폴더를 덮어쓰지 않게 하는 안전장치다(--skip-test로 생략 가능).
+#   관련: test_central_docs_collector.py
+# 24 프로그램 진입점
+#   설명: CLI 인자를 해석해 --test(테스트만), -f/--find(키워드 검색), 기본(전체 수집) 중 하나를 수행한다.
+#   관련: build_arg_parser(), collect_all()
