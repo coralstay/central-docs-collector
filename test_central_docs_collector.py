@@ -225,10 +225,41 @@ class TestWorkspaceClassification(unittest.TestCase):
         self.assertIsNone(collector.classify_workspace_file(p_dot_oss_md, self.ws))
         self.assertIsNone(collector.classify_workspace_file(p_dot_oss_adoc, self.ws))
 
-        # scan_workspace 및 COVERAGE_AUDIT 모두 .opensource 하위를 프루닝해야 함
+        # scan_workspace 및 COVERAGE_AUDIT 모두 .opensource 하위를 프루닝하고 정상 프로젝트는 수집해야 함
         self._touch("my-proj/README.md", "# My Proj\n")
         scanned = collector.scan_workspace(self.ws)
+        self.assertTrue(any(rel == "my-proj/README.md" for *_, rel in scanned))
         self.assertTrue(all(".opensource" not in rel for *_, rel in scanned))
+
+        # extract_git_commit_logs도 .opensource 내부 git 클론은 프루닝하고 정상 저장소만 수집해야 함
+        oss_repo = self.ws / "freeride" / ".opensource" / "fake-oss"
+        normal_repo = self.ws / "my-proj"
+        for rdir, msg in ((oss_repo, "chore: external oss commit"), (normal_repo, "feat: owned project commit")):
+            rdir.mkdir(parents=True, exist_ok=True)
+            (rdir / "sample.txt").write_text("x\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(rdir), "init", "-q"], check=True)
+            subprocess.run(["git", "-C", str(rdir), "add", "-A"], check=True)
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(rdir),
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "user.name=tester",
+                    "-c",
+                    "user.email=t@local",
+                    "commit",
+                    "-q",
+                    "-m",
+                    msg,
+                ],
+                check=True,
+            )
+        commits_by_repo = collector.extract_git_commit_logs(self.ws)
+        self.assertIn("my-proj", commits_by_repo)
+        self.assertTrue(all(".opensource" not in bucket for bucket in commits_by_repo))
         with tempfile.TemporaryDirectory() as td:
             target = Path(td)
             collected_items = [
