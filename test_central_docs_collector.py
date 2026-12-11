@@ -5,7 +5,7 @@
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-11-06'
-# updated_date: '2026-12-10'
+# updated_date: '2026-12-11'
 # ---
 # [설계 메모]
 # 기존 배너 정보: File Name = test_central_docs_collector.py.
@@ -213,6 +213,8 @@ class TestWorkspaceClassification(unittest.TestCase):
         p_fzf = self._touch("fzf/.github/workflows/linux.yml")
         p_ocr_page = self._touch("freeride/handcrafted-python/sample/round2/pages/p01/vlm_only.md")
         p_scraped = self._touch("freeride/devOps-LifeCycle/content_data/docs-podman/1page.md")
+        p_dot_oss_md = self._touch("freeride/.opensource/cpython/v3.12.13/README.md")
+        p_dot_oss_adoc = self._touch("freeride/.opensource/Pro-Spring-7/main/README.adoc")
 
         self.assertIsNone(collector.classify_workspace_file(p_wt, self.ws))
         self.assertIsNone(collector.classify_workspace_file(p_tlpi, self.ws))
@@ -220,6 +222,42 @@ class TestWorkspaceClassification(unittest.TestCase):
         self.assertIsNone(collector.classify_workspace_file(p_fzf, self.ws))
         self.assertIsNone(collector.classify_workspace_file(p_ocr_page, self.ws))
         self.assertIsNone(collector.classify_workspace_file(p_scraped, self.ws))
+        self.assertIsNone(collector.classify_workspace_file(p_dot_oss_md, self.ws))
+        self.assertIsNone(collector.classify_workspace_file(p_dot_oss_adoc, self.ws))
+
+        # scan_workspace 및 COVERAGE_AUDIT 모두 .opensource 하위를 프루닝해야 함
+        self._touch("my-proj/README.md", "# My Proj\n")
+        scanned = collector.scan_workspace(self.ws)
+        self.assertTrue(all(".opensource" not in rel for *_, rel in scanned))
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td)
+            collected_items = [
+                collector.CollectedItem(
+                    category=cat,
+                    subcategory=sub,
+                    project=proj,
+                    origin_scope=scope,
+                    source_path=str(fp),
+                    display_rel_path=rel,
+                    flat_filename=collector.build_flat_filename(cat, scope, rel),
+                    extension=fp.suffix.lower(),
+                    size_bytes=fp.stat().st_size,
+                    modified_at="2026-12-11 00:00",
+                    sha256="0" * 16,
+                )
+                for fp, cat, sub, proj, scope, rel in scanned
+            ]
+            _, audit_warnings = collector.generate_coverage_audit_markdown(
+                target_dir=target,
+                workspace_root=self.ws,
+                items=collected_items,
+                prompt_count=0,
+                preserved_prompt_count=0,
+                commits_by_repo={},
+                prev_stats={},
+                include_global=False,
+            )
+            self.assertEqual(audit_warnings, [])
 
 
 class TestFlatFilenameGeneration(unittest.TestCase):

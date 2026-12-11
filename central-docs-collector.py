@@ -6,7 +6,7 @@
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-11-06'
-# updated_date: '2026-12-10'
+# updated_date: '2026-12-11'
 # ---
 # [설계 메모]
 # 기존 배너 정보: File Name = central-docs-collector.py, Author = coralstay, Updated At = 2026-10-29.
@@ -434,9 +434,9 @@ EXCLUDED_DIR_NAMES: set[str] = {
     "presence", "crashes", "log", "updater", "builtin", "lib", "bin",
 }
 
-# 외부 서적 샘플 코드·외부 오픈소스 클론(fzf)·벤더 레퍼런스 등 엔지니어링 의사결정과 무관한 폴더명
+# 외부 서적 샘플 코드·외부 오픈소스 클론(fzf)·벤더 레퍼런스·.opensource 링크 등 엔지니어링 의사결정과 무관한 폴더명
 EXTERNAL_NOISE_DIRS: set[str] = {
-    "references", "practice", "tlpi-dist", "official_sources", "contents", "fzf", "opensource",
+    "references", "practice", "tlpi-dist", "official_sources", "contents", "fzf", "opensource", ".opensource",
 }
 
 # 1-5. 보안 차단 규칙 (절대 수집하지 않는 실제 환경변수·토큰·인증서·DB 캐시)
