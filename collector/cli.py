@@ -418,7 +418,7 @@ def run_cli(
             _silence_broken_pipe_stdout()
             raise SystemExit(141) from None
         except SystemExit as exit_error:
-            if _flush_stdout_safely() and exit_error.code in (0, None):
+            if _flush_stdout_safely() and exit_error.code in (0, 1, None):
                 raise SystemExit(141) from None
             raise
         except KeyboardInterrupt:

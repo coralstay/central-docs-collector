@@ -430,7 +430,7 @@ def run_self_tests(verbose: bool = False) -> None:
         print("❌ 사전 검증 테스트(test_central_docs_collector.py) 실패! 수집을 중단합니다:\n", file=sys.stderr)
         print(result.stderr or result.stdout, file=sys.stderr)
         raise SystemExit(result.returncode)
-    print("✅ 사전 검증 테스트(test_central_docs_collector.py) 통과")
+    print("✅ 사전 검증 테스트(test_central_docs_collector.py) 통과", file=sys.stderr)
 
 
 # ======== 노트 ========

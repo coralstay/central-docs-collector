@@ -26,6 +26,7 @@ from __future__ import annotations
 import contextlib
 import json
 import math
+import sys
 from pathlib import Path
 
 from collector import domain
@@ -419,9 +420,9 @@ class CollectCommand:  # ---- 1
                 push_remote=self._options.git_push, runtime_context=self._runtime_context,
             )
             if committed:
-                print("📸 로컬 Git 스냅샷 커밋 완료 (~/central-docs)")
+                print("📸 로컬 Git 스냅샷 커밋 완료 (~/central-docs)", file=sys.stderr)
             else:
-                print("📦 로컬 Git 스냅샷: 변경 사항 없음 (커밋 생략)")
+                print("📦 로컬 Git 스냅샷: 변경 사항 없음 (커밋 생략)", file=sys.stderr)
         if self._options.notify and audit_warnings:
             send_macos_notification("central-docs 감사 경고", "; ".join(audit_warnings))
 
