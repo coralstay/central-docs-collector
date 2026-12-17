@@ -44,7 +44,7 @@ def emit_pipe_envelope(
                 "verdict": verdict,
                 **item,
             }
-            print(json.dumps(record, ensure_ascii=False))
+            print(json.dumps(record, ensure_ascii=False), flush=True)
         return
     payload = {
         "schema_version": 1,

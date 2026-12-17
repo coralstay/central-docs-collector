@@ -155,7 +155,7 @@ class TestFaultInjectionSignalsAndEdgeCases(unittest.TestCase):
             stderr_bytes = child_process.stderr.read()
             child_process.stderr.close()
             return_code = child_process.wait(timeout=10)
-            self.assertIn(return_code, (0, -signal.SIGPIPE), f"{flag}: rc={return_code}, stderr={stderr_bytes!r}")
+            self.assertIn(return_code, (141, -signal.SIGPIPE), f"{flag}: rc={return_code}, stderr={stderr_bytes!r}")
             self.assertEqual(stderr_bytes, b"", f"{flag} leaked stderr on closed stdout pipe")
 
     def test_fi4_sigterm_handler_and_atomic_reconvergence(self) -> None:

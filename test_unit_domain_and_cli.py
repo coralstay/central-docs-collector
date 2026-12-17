@@ -484,11 +484,11 @@ class TestCliModelsBucketsTextAndMarkdownGuards(unittest.TestCase):
 
             with mock.patch.object(cli, "_flush_stdout_safely", return_value=True), self.assertRaises(SystemExit) as flush_exit:
                 cli.run_cli(["-w", str(default_workspace), "-t", str(root / "tg"), "--uninstall-launchd"], hooks=_make_hooks(lambda v: None))
-            self.assertEqual(flush_exit.exception.code, 0)
+            self.assertEqual(flush_exit.exception.code, 141)
             with mock.patch.object(cli, "_silence_broken_pipe_stdout") as spy_bp, self.assertRaises(SystemExit) as pipe_exit:
                 cli.run_cli(["--test"], hooks=_make_hooks(lambda v: (_ for _ in ()).throw(BrokenPipeError())))
-            self.assertEqual((pipe_exit.exception.code, spy_bp.call_count), (0, 1))
-            for exit_code, flush_broken, expected_code in ((0, True, 0), (None, True, 0), (2, True, 2), (0, False, 0)):
+            self.assertEqual((pipe_exit.exception.code, spy_bp.call_count), (141, 1))
+            for exit_code, flush_broken, expected_code in ((0, True, 141), (None, True, 141), (2, True, 2), (0, False, 0)):
                 with mock.patch.object(cli, "_flush_stdout_safely", return_value=flush_broken), self.assertRaises(SystemExit) as sysexit_err:
                     cli.run_cli(["--test"], hooks=_make_hooks(lambda v, code=exit_code: (_ for _ in ()).throw(SystemExit(code))))
                 self.assertEqual(sysexit_err.exception.code, expected_code)

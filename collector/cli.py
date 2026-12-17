@@ -413,13 +413,13 @@ def run_cli(
             args = build_arg_parser(effective_context).parse_args(argv)
             _dispatch_cli_args(args, effective_context, effective_hooks)
             if _flush_stdout_safely():
-                raise SystemExit(0)
+                raise SystemExit(141)
         except BrokenPipeError:
             _silence_broken_pipe_stdout()
-            raise SystemExit(0) from None
+            raise SystemExit(141) from None
         except SystemExit as exit_error:
             if _flush_stdout_safely() and exit_error.code in (0, None):
-                raise SystemExit(0) from None
+                raise SystemExit(141) from None
             raise
         except KeyboardInterrupt:
             raise SystemExit(130) from None
