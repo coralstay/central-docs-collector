@@ -116,6 +116,18 @@ def emit_launchd_pipe_status(
 
 def emit_find_pipe_error(keyword_raw: str, error_message: str, output_format: str) -> None:
     """키워드 검색 실패 상태를 JSON/NDJSON 파이프 봉투로 출력한다."""
+    if output_format == "ndjson":
+        record = {
+            "schema_version": 1,
+            "tool": "central-docs",
+            "command": "find",
+            "verdict": "FAIL",
+            "query": keyword_raw,
+            "matches": 0,
+            "error": error_message,
+        }
+        print(json.dumps(record, ensure_ascii=False), flush=True)
+        return
     emit_pipe_envelope("find", "FAIL", {"query": keyword_raw, "matches": 0, "error": error_message}, [], output_format)
 
 
