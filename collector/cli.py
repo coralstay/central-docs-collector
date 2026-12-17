@@ -158,9 +158,16 @@ def build_arg_parser(runtime_context: RuntimeContext | None = None) -> argparse.
     default_target = effective_context.default_target_dir
     parser = _PosixArgumentParser(
         prog="central-docs",
-        description="소프트웨어 설계·구현·운영·보안 결정사항 및 AI(Claude/Antigravity/Prompt/Skill/Hook) 자산 중앙 수집기",
+        description=(
+            "central-docs — 설계·결정·프롬프트 자산 다계층 민감정보 정화 중앙 수집·검색기\n\n"
+            "Examples:\n"
+            "  central-docs --launchd-status --json\n"
+            "  central-docs -f decision --format ndjson | jq -r '.path'"
+        ),
+        epilog="Exit Codes: 0 정상 | 1 테스트·검색·실행 실패 | 2 인자 오류 | 130 SIGINT\nEnvironment: NO_COLOR",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("--version", action="version", version=f"%(prog)s {COLLECTOR_VERSION}")
+    parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {COLLECTOR_VERSION}")
     parser.add_argument("-w", "--workspace", type=Path, default=default_workspace_dir, help=f"스캔할 워크스페이스 루트 경로 (기본값: {default_workspace_dir})")
     parser.add_argument("-t", "--target", type=Path, default=None, help=f"수집된 파일을 저장할 중앙 폴더 (기본값: {default_target})")
     parser.add_argument("-f", "--find", type=str, default=None, help="수집된 파일명·원본 경로 또는 과거 프롬프트 내용에서 키워드를 즉시 검색")
