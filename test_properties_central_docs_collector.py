@@ -5,7 +5,7 @@
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-12-11'
-# updated_date: '2026-12-11'
+# updated_date: '2026-12-12'
 # ---
 # [왜] 고정된 예시 단위 테스트만으로는 임의 유니코드·공백·특수문자·충돌 경로·탐색 순서 조합에서
 #   발생하는 멱등성 붕괴, 비결정적 출력, 파일명 길이 초과, 크래시 결함을 충분히 잡기 어렵다.
@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -29,13 +30,15 @@ import sys
 import tempfile
 import unicodedata
 import unittest
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
+UTC = timezone.utc
+
 try:
     from hypothesis import given, settings
-    from hypothesis import strategies as st
+    from hypothesis import strategies as hypothesis_strategies
 
     HAS_HYPOTHESIS = True
 except ImportError:
@@ -92,7 +95,7 @@ def _sanitize_fs_segment(raw: str, fallback: str = "item") -> str:
 
 
 def _materialize_workspace(
-    ws: Path,
+    workspace_dir: Path,
     entries: list[tuple[str, str, str, str, str, bool]],
     chaos: bool = False,
 ) -> None:
@@ -101,8 +104,8 @@ def _materialize_workspace(
     APFS 대소문자 비구분 충돌을 피하기 위해 생성 시 소문자 NFC 경로를 추적한다.
     """
     created_lower: set[str] = set()
-    for idx, (repo, subdir, stem, ext, content, use_nfd) in enumerate(entries):
-        safe_stem = _sanitize_fs_segment(stem, fallback=f"doc_{idx}")
+    for entry_index, (repo, subdir, stem, ext, content, use_nfd) in enumerate(entries):
+        safe_stem = _sanitize_fs_segment(stem, fallback=f"doc_{entry_index}")
         fname = f"{safe_stem}{ext}"
         if use_nfd:
             fname = unicodedata.normalize("NFD", fname)
@@ -112,13 +115,13 @@ def _materialize_workspace(
         if key in created_lower:
             continue
         created_lower.add(key)
-        fpath = ws / Path(*rel_parts)
+        fpath = workspace_dir / Path(*rel_parts)
         fpath.parent.mkdir(parents=True, exist_ok=True)
         fpath.write_text(content, encoding="utf-8")
 
     if chaos:
         # 빈 파일, *.bak 파일·폴더, 깨진 심볼릭 링크, 자기참조 링크, 비-UTF8 바이너리 .md 주입
-        chaos_dir = ws / "chaos-repo"
+        chaos_dir = workspace_dir / "chaos-repo"
         chaos_dir.mkdir(parents=True, exist_ok=True)
         (chaos_dir / "empty.md").write_text("", encoding="utf-8")
         (chaos_dir / "README.md.bak").write_text("# must be ignored\n", encoding="utf-8")
@@ -190,9 +193,12 @@ def _check_pure_utilities_invariants(
         assert forbidden not in uri
 
 
-def _check_sanitize_idempotency(text: str) -> None:
+def _check_sanitize_idempotency(text: str, injected_secret: str = "") -> None:
     stats1: dict[str, int] = {}
     once = collector.sanitize_public_text(text, stats=stats1)
+    if injected_secret:
+        assert injected_secret not in once, f"injected secret leaked: {injected_secret!r} in {once!r}"
+        assert sum(stats1.values()) >= 1, f"expected redaction stats for {injected_secret!r}, got {stats1}"
     stats2: dict[str, int] = {}
     twice = collector.sanitize_public_text(once, stats=stats2)
     assert twice == once, f"sanitize_public_text is not idempotent: {once!r} != {twice!r}"
@@ -222,41 +228,55 @@ def _check_bak_and_secret_blocking(parent_parts: list[str], stem: str, variant: 
     assert collector.is_secret_or_blocked(nfd_path), f"Expected blocked NFD path: {nfd_path}"
 
 
+def _write_mock_claude_history(mock_claude: Path, workspace_dir: Path, prompt_texts: list[str]) -> None:
+    mock_claude.mkdir()
+    hist_lines = [
+        json.dumps(
+            {
+                "display": ptxt,
+                "timestamp": 1791200000000 + (i * 5000),
+                "project": str(workspace_dir / "alpha"),
+                "sessionId": f"pbt-sess-{i}",
+            },
+            ensure_ascii=False,
+        )
+        for i, ptxt in enumerate(prompt_texts)
+    ]
+    (mock_claude / "history.jsonl").write_text("\n".join(hist_lines) + "\n", encoding="utf-8")
+
+
+def _assert_manifest_integrity(target: Path, manifest_path: Path, expected_count: int) -> None:
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["total_count"] == expected_count
+    for item in manifest["items"]:
+        fpath = target / item["flat_filename"]
+        assert fpath.is_file()
+        assert len(item["flat_filename"].encode("utf-8")) <= collector.MAX_FLAT_FILENAME_BYTES
+        assert hashlib.sha256(fpath.read_bytes()).hexdigest()[:16] == item["sha256"]
+
+
 def _check_workspace_collect_idempotency(
     entries: list[tuple[str, str, str, str, str, bool]],
     prompt_texts: list[str],
 ) -> None:
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
-        ws = root / "githubs"
+        workspace_dir = root / "githubs"
         target = root / "central-docs"
-        ws.mkdir()
-        _materialize_workspace(ws, entries, chaos=True)
+        workspace_dir.mkdir()
+        _materialize_workspace(workspace_dir, entries, chaos=True)
 
         # 공백 vs 언더스코어 충돌 쌍을 항상 포함시켜 충돌 해소 멱등성도 함께 검증
-        (ws / "alpha" / "docs").mkdir(parents=True, exist_ok=True)
-        (ws / "alpha" / "docs" / "same name.md").write_text("# Space doc\n", encoding="utf-8")
-        (ws / "alpha" / "docs" / "same_name.md").write_text("# Underscore doc\n", encoding="utf-8")
+        (workspace_dir / "alpha" / "docs").mkdir(parents=True, exist_ok=True)
+        (workspace_dir / "alpha" / "docs" / "same name.md").write_text("# Space doc\n", encoding="utf-8")
+        (workspace_dir / "alpha" / "docs" / "same_name.md").write_text("# Underscore doc\n", encoding="utf-8")
 
         include_global = bool(prompt_texts)
         mock_claude = root / ".claude"
         empty = root / ".empty"
         empty.mkdir()
         if include_global:
-            mock_claude.mkdir()
-            hist_lines = [
-                json.dumps(
-                    {
-                        "display": ptxt,
-                        "timestamp": 1791200000000 + (i * 5000),
-                        "project": str(ws / "alpha"),
-                        "sessionId": f"pbt-sess-{i}",
-                    },
-                    ensure_ascii=False,
-                )
-                for i, ptxt in enumerate(prompt_texts)
-            ]
-            (mock_claude / "history.jsonl").write_text("\n".join(hist_lines) + "\n", encoding="utf-8")
+            _write_mock_claude_history(mock_claude, workspace_dir, prompt_texts)
 
         t1 = datetime(2026, 12, 11, 14, 0, 0, tzinfo=UTC)
         t2 = t1 + timedelta(minutes=2, seconds=5)
@@ -268,37 +288,26 @@ def _check_workspace_collect_idempotency(
             def now(cls, tz=None):
                 return cls.current if tz is None else cls.current.astimezone(tz)
 
-        with (
-            mock.patch.object(collector, "CLAUDE_HOME", mock_claude),
-            mock.patch.object(collector, "GEMINI_HOME", empty),
-            mock.patch.object(collector, "CODEX_HOME", empty),
-            mock.patch.object(collector, "CURSOR_HOME", empty),
-            mock.patch.object(collector, "datetime", _SteppedDateTime),
-        ):
+        with contextlib.ExitStack() as patch_stack:
+            patch_stack.enter_context(mock.patch.object(collector, "CLAUDE_HOME", mock_claude))
+            patch_stack.enter_context(mock.patch.object(collector, "GEMINI_HOME", empty))
+            patch_stack.enter_context(mock.patch.object(collector, "CODEX_HOME", empty))
+            patch_stack.enter_context(mock.patch.object(collector, "CURSOR_HOME", empty))
+            patch_stack.enter_context(mock.patch.object(collector, "datetime", _SteppedDateTime))
             items1, p1, _, manifest_path = collector.collect_all(
-                ws, target, include_global=include_global, sanitize=True
+                workspace_dir, target, include_global=include_global, sanitize=True
             )
             snap1 = _snapshot_tree(target)
-
             _SteppedDateTime.current = t2
             items2, p2, _, _ = collector.collect_all(
-                ws, target, include_global=include_global, sanitize=True
+                workspace_dir, target, include_global=include_global, sanitize=True
             )
             snap2 = _snapshot_tree(target)
 
         assert snap1 == snap2, f"Non-idempotent files: {[k for k in set(snap1) | set(snap2) if snap1.get(k) != snap2.get(k)]}"
-        assert len(items1) == len(items2)
-        assert p1 == p2
-        assert not any(".cdc_tmp_" in k for k in snap2)
-        assert not any(".bak" in k for k in snap2)
-
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        assert manifest["total_count"] == len(items2)
-        for item in manifest["items"]:
-            fpath = target / item["flat_filename"]
-            assert fpath.is_file()
-            assert len(item["flat_filename"].encode("utf-8")) <= collector.MAX_FLAT_FILENAME_BYTES
-            assert collector.compute_sha256(fpath) == item["sha256"]
+        assert len(items1) == len(items2) and p1 == p2
+        assert not any(".cdc_tmp_" in k or ".bak" in k for k in snap2)
+        _assert_manifest_integrity(target, manifest_path, len(items2))
 
 
 def _check_workspace_order_determinism(
@@ -308,12 +317,12 @@ def _check_workspace_order_determinism(
 ) -> None:
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
-        ws = root / "githubs"
-        ws.mkdir()
-        _materialize_workspace(ws, entries, chaos=True)
-        (ws / "alpha" / "docs").mkdir(parents=True, exist_ok=True)
-        (ws / "alpha" / "docs" / "collide file.md").write_text("# Space\n", encoding="utf-8")
-        (ws / "alpha" / "docs" / "collide_file.md").write_text("# Underscore\n", encoding="utf-8")
+        workspace_dir = root / "githubs"
+        workspace_dir.mkdir()
+        _materialize_workspace(workspace_dir, entries, chaos=True)
+        (workspace_dir / "alpha" / "docs").mkdir(parents=True, exist_ok=True)
+        (workspace_dir / "alpha" / "docs" / "collide file.md").write_text("# Space\n", encoding="utf-8")
+        (workspace_dir / "alpha" / "docs" / "collide_file.md").write_text("# Underscore\n", encoding="utf-8")
 
         fixed_now = datetime(2026, 12, 11, 15, 30, 0, tzinfo=UTC)
 
@@ -339,9 +348,9 @@ def _check_workspace_order_determinism(
         target_b = root / "target-b"
         with mock.patch.object(collector, "datetime", _FrozenDateTime):
             with mock.patch.object(collector.os, "walk", side_effect=_make_walk(seed_a)):
-                items_a, _, _, _ = collector.collect_all(ws, target_a, include_global=False, sanitize=True)
+                items_a, _, _, _ = collector.collect_all(workspace_dir, target_a, include_global=False, sanitize=True)
             with mock.patch.object(collector.os, "walk", side_effect=_make_walk(seed_b)):
-                items_b, _, _, _ = collector.collect_all(ws, target_b, include_global=False, sanitize=True)
+                items_b, _, _, _ = collector.collect_all(workspace_dir, target_b, include_global=False, sanitize=True)
 
         assert [i.flat_filename for i in items_a] == [i.flat_filename for i in items_b]
         assert [i.sha256 for i in items_a] == [i.sha256 for i in items_b]
@@ -361,21 +370,21 @@ def _check_chaotic_safety_no_crash(
 ) -> None:
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
-        ws = root / "githubs"
+        workspace_dir = root / "githubs"
         target = root / "central-docs"
-        ws.mkdir()
-        _materialize_workspace(ws, entries, chaos=True)
+        workspace_dir.mkdir()
+        _materialize_workspace(workspace_dir, entries, chaos=True)
 
         items, _, index_path, manifest_path = collector.collect_all(
-            ws, target, include_global=False, sanitize=True
+            workspace_dir, target, include_global=False, sanitize=True
         )
         assert index_path.is_file()
         assert manifest_path.is_file()
         for it in items:
             assert len(it.flat_filename.encode("utf-8")) <= collector.MAX_FLAT_FILENAME_BYTES
 
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
+        output_buffer = io.StringIO()
+        with contextlib.redirect_stdout(output_buffer):
             collector.run_keyword_search(target, search_keyword)
 
 
@@ -384,29 +393,29 @@ def _check_chaotic_safety_no_crash(
 # ==============================================================================
 
 if HAS_HYPOTHESIS:
-    _ENTRY_STRATEGY = st.tuples(
-        st.sampled_from(_REPO_POOL),
-        st.sampled_from(_SUBDIR_POOL),
-        st.text(alphabet=_SAFE_NAME_CHARS, min_size=1, max_size=24),
-        st.sampled_from(_EXT_POOL),
-        st.one_of(
-            st.just(""),
-            st.text(min_size=1, max_size=120),
-            st.sampled_from(_SECRET_SAMPLE_POOL).map(lambda s: f"# Doc\nValue: {s}\n"),
+    _ENTRY_STRATEGY = hypothesis_strategies.tuples(
+        hypothesis_strategies.sampled_from(_REPO_POOL),
+        hypothesis_strategies.sampled_from(_SUBDIR_POOL),
+        hypothesis_strategies.text(alphabet=_SAFE_NAME_CHARS, min_size=1, max_size=24),
+        hypothesis_strategies.sampled_from(_EXT_POOL),
+        hypothesis_strategies.one_of(
+            hypothesis_strategies.just(""),
+            hypothesis_strategies.text(min_size=1, max_size=120),
+            hypothesis_strategies.sampled_from(_SECRET_SAMPLE_POOL).map(lambda s: f"# Doc\nValue: {s}\n"),
         ),
-        st.booleans(),
+        hypothesis_strategies.booleans(),
     )
-    _ENTRIES_LIST_STRATEGY = st.lists(_ENTRY_STRATEGY, min_size=1, max_size=8)
-    _PROMPT_STRATEGY = st.one_of(
-        st.text(min_size=1, max_size=80),
-        st.sampled_from(_SECRET_SAMPLE_POOL).map(lambda s: f"프롬프트 검증 {s} 끝"),
+    _ENTRIES_LIST_STRATEGY = hypothesis_strategies.lists(_ENTRY_STRATEGY, min_size=1, max_size=8)
+    _PROMPT_STRATEGY = hypothesis_strategies.one_of(
+        hypothesis_strategies.text(min_size=1, max_size=80),
+        hypothesis_strategies.sampled_from(_SECRET_SAMPLE_POOL).map(lambda s: f"프롬프트 검증 {s} 끝"),
     )
 
 
 def _gen_random_entries(rng: random.Random) -> list[tuple[str, str, str, str, str, bool]]:
-    n = rng.randint(1, 7)
+    entry_count = rng.randint(1, 7)
     out: list[tuple[str, str, str, str, str, bool]] = []
-    for _ in range(n):
+    for _ in range(entry_count):
         repo = rng.choice(_REPO_POOL)
         subdir = rng.choice(_SUBDIR_POOL)
         stem_len = rng.randint(1, 20)
@@ -432,11 +441,11 @@ class TestCentralDocsPropertyBased(unittest.TestCase):
 
         @settings(max_examples=120, deadline=None, database=None)
         @given(
-            category=st.sampled_from(tuple(collector.CATEGORY_META.keys())),
-            origin_scope=st.sampled_from(("workspace", "global-claude", "global-antigravity")),
-            display_rel_path=st.text(min_size=0, max_size=320),
-            max_bytes=st.integers(min_value=24, max_value=240),
-            raw_text=st.text(min_size=0, max_size=200),
+            category=hypothesis_strategies.sampled_from(tuple(collector.CATEGORY_META.keys())),
+            origin_scope=hypothesis_strategies.sampled_from(("workspace", "global-claude", "global-antigravity")),
+            display_rel_path=hypothesis_strategies.text(min_size=0, max_size=320),
+            max_bytes=hypothesis_strategies.integers(min_value=24, max_value=240),
+            raw_text=hypothesis_strategies.text(min_size=0, max_size=200),
         )
         def test_property_pure_utilities_bounds_and_safety(
             self,
@@ -450,20 +459,26 @@ class TestCentralDocsPropertyBased(unittest.TestCase):
 
         @settings(max_examples=120, deadline=None, database=None)
         @given(
-            prefix=st.text(min_size=0, max_size=60),
-            token=st.one_of(st.just(""), st.sampled_from(_SECRET_SAMPLE_POOL)),
-            suffix=st.text(min_size=0, max_size=60),
+            prefix=hypothesis_strategies.text(min_size=0, max_size=60),
+            token=hypothesis_strategies.one_of(
+                hypothesis_strategies.just(""), hypothesis_strategies.sampled_from(_SECRET_SAMPLE_POOL)
+            ),
+            suffix=hypothesis_strategies.text(min_size=0, max_size=60),
         )
         def test_property_sanitize_public_text_idempotent(
             self, prefix: str, token: str, suffix: str
         ) -> None:
-            _check_sanitize_idempotency(f"{prefix} {token} {suffix}")
+            _check_sanitize_idempotency(f"{prefix} {token} {suffix}", injected_secret=token)
 
         @settings(max_examples=120, deadline=None, database=None)
         @given(
-            parent_parts=st.lists(st.text(alphabet=_SAFE_NAME_CHARS, min_size=1, max_size=16), min_size=0, max_size=4),
-            stem=st.text(alphabet=_SAFE_NAME_CHARS, min_size=1, max_size=20),
-            variant=st.sampled_from(("dot_bak", "dot_bak_upper", "bak_mid", "bak_dir", "env_secret", "key_suffix", "oauth")),
+            parent_parts=hypothesis_strategies.lists(
+                hypothesis_strategies.text(alphabet=_SAFE_NAME_CHARS, min_size=1, max_size=16), min_size=0, max_size=4
+            ),
+            stem=hypothesis_strategies.text(alphabet=_SAFE_NAME_CHARS, min_size=1, max_size=20),
+            variant=hypothesis_strategies.sampled_from(
+                ("dot_bak", "dot_bak_upper", "bak_mid", "bak_dir", "env_secret", "key_suffix", "oauth")
+            ),
         )
         def test_property_bak_and_secret_paths_always_blocked(
             self, parent_parts: list[str], stem: str, variant: str
@@ -473,7 +488,7 @@ class TestCentralDocsPropertyBased(unittest.TestCase):
         @settings(max_examples=35, deadline=None, database=None)
         @given(
             entries=_ENTRIES_LIST_STRATEGY,
-            prompt_texts=st.lists(_PROMPT_STRATEGY, min_size=0, max_size=3),
+            prompt_texts=hypothesis_strategies.lists(_PROMPT_STRATEGY, min_size=0, max_size=3),
         )
         def test_property_collect_all_byte_idempotency(
             self,
@@ -485,8 +500,8 @@ class TestCentralDocsPropertyBased(unittest.TestCase):
         @settings(max_examples=35, deadline=None, database=None)
         @given(
             entries=_ENTRIES_LIST_STRATEGY,
-            seed_a=st.integers(min_value=0, max_value=10000),
-            seed_b=st.integers(min_value=0, max_value=10000),
+            seed_a=hypothesis_strategies.integers(min_value=0, max_value=10000),
+            seed_b=hypothesis_strategies.integers(min_value=0, max_value=10000),
         )
         def test_property_collect_all_order_determinism(
             self,
@@ -499,7 +514,7 @@ class TestCentralDocsPropertyBased(unittest.TestCase):
         @settings(max_examples=35, deadline=None, database=None)
         @given(
             entries=_ENTRIES_LIST_STRATEGY,
-            search_keyword=st.text(min_size=0, max_size=40),
+            search_keyword=hypothesis_strategies.text(min_size=0, max_size=40),
         )
         def test_property_collect_and_search_never_crash(
             self,
@@ -529,7 +544,7 @@ class TestCentralDocsPropertyBased(unittest.TestCase):
                 prefix = "".join(rng.choice(pool) for _ in range(rng.randint(0, 40)))
                 token = rng.choice(("", *_SECRET_SAMPLE_POOL))
                 suffix = "".join(rng.choice(pool) for _ in range(rng.randint(0, 40)))
-                _check_sanitize_idempotency(f"{prefix} {token} {suffix}")
+                _check_sanitize_idempotency(f"{prefix} {token} {suffix}", injected_secret=token)
 
         def test_property_bak_and_secret_paths_always_blocked(self) -> None:
             rng = random.Random(20261213)
