@@ -5,14 +5,14 @@
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-12-11'
-# updated_date: '2026-12-12'
+# updated_date: '2026-12-19'
 # ---
 # [왜] L0~L4 프롬프트·컨텍스트 계층 정의, 논문 인용, Chip Huyen 링크, 계층별 규약 템플릿은
 #   약 270줄에 달하는 정적 참조 카탈로그이므로 분류/정화 설정(config.py)과 분리해 단일 파일 450줄 피트니스 한도를 지킨다.
 #   참고 도서: 클린 소프트웨어 (SRP·CCP), 리팩터링 2판 (Extract Module),
 #   Chip Huyen AI Engineering (O'Reilly, 2025, Ch.5-6).
-#   참고 논문: Wallace et al. (2024, arXiv:2404.13208), Liu et al. (2023, arXiv:2307.03172),
-#   Packer et al. (2023, arXiv:2310.08560), Schulhoff et al. (2024, arXiv:2406.06608),
+#   참고 논문(개념적 영감 — 정적 아카이브 분류의 직접 런타임 구현이 아님): Wallace et al. (2024, arXiv:2404.13208),
+#   Liu et al. (2023, arXiv:2307.03172), Packer et al. (2023, arXiv:2310.08560), Schulhoff et al. (2024, arXiv:2406.06608),
 #   Chen et al. (2025, arXiv:2503.02400), Bouzenia & Pradel (2025, arXiv:2506.18824),
 #   Mei et al. (2025, arXiv:2507.13334).
 # [동작] HIERARCHY_LAYER_META, HIERARCHY_REFERENCES, CHIP_HUYEN_REFERENCES, HIERARCHY_LAYER_SPECS,
@@ -27,13 +27,13 @@ HIERARCHY_LAYER_META: dict[str, tuple[str, str, str, str]] = {
         "00-L0-system-policy",
         "🛡️ L0 · System / Constitution (최상위 불변 정책 · 전역 규칙)",
         "하위 지시가 절대 덮어쓸 수 없는 전역 소유권 규칙, 보안 정책, CI/운영 가드레일",
-        "Wallace et al. (2024, arXiv:2404.13208) Privileged System Tier; Chip Huyen (2025, Ch.5) System Prompt & Instruction Hierarchy",
+        "개념적 영감(Inspired by): Wallace et al. (2024, arXiv:2404.13208, 모델 가중치 권한 계층 학습); Chip Huyen (2025, Ch.5) — 주의: 정적 디렉터리 분류만으로 런타임 프롬프트 인젝션 방어가 자동 성립하지 않음",
     ),
     "L1-repo-context": (
         "01-L1-repo-context",
         "🏛️ L1 · Developer Spec & Long-Term Memory (저장소 규범 · ADR · 장기 메모리)",
         "프로젝트 지침(CLAUDE.md/AGENTS.md), ADR, 설계서, 프로젝트 장기 메모리, 워크스페이스 SSOT(.tsv)",
-        "Chip Huyen (2025, Ch.5-6) Separating Prompts from Code & Memory; Packer et al. (2023, arXiv:2310.08560) Core/Archival Memory",
+        "개념적 영감(Inspired by): Chip Huyen (2025, Ch.5-6) Separating Prompts from Code & Memory; Packer et al. (2023, arXiv:2310.08560, 런타임 가상 메모리 페이징 비유 — 본 도구는 정적 아카이브 수집기)",
     ),
     "L2-skills-tools": (
         "02-L2-skills-tools",
@@ -66,7 +66,7 @@ HIERARCHY_REFERENCES: tuple[tuple[str, str, str, str], ...] = (
         "Wallace et al. (OpenAI, 2024)",
         "The Instruction Hierarchy: Training LLMs to Prioritize Privileged Instructions (arXiv:2404.13208)",
         "https://arxiv.org/abs/2404.13208",
-        "System > User > Tool Output 권한 계층 정립 — 하위 계층 입력이 상위 정책을 덮어쓰지 못하도록 모델·설계 수준 계층화",
+        "개념적 영감(Inspired by): 모델 가중치 미세조정 기반 System > User > Tool Output 권한 계층 개념을 정적 문서 폴더 분류(L0~L4)의 명명 체계로 차용(런타임 방어 대체 아님)",
     ),
     (
         "Liu et al. (Stanford/UC Berkeley, 2023 / TACL 2024)",
@@ -78,7 +78,7 @@ HIERARCHY_REFERENCES: tuple[tuple[str, str, str, str], ...] = (
         "Packer et al. (UC Berkeley, 2023)",
         "MemGPT: Towards LLMs as Operating Systems (arXiv:2310.08560)",
         "https://arxiv.org/abs/2310.08560",
-        "OS 가상 메모리 비유 기반 Core Memory(L1) / Working Context(L3) / Recall·Archival Storage(L4) 계층 메모리 모델 제시",
+        "개념적 영감(Inspired by): 런타임 함수 호출 기반 OS 가상 메모리 페이징 비유를 정적 아카이브 계층(L1/L3/L4) 분류에 참고",
     ),
     (
         "Schulhoff et al. (UMD/OpenAI/Stanford/Microsoft, 2024)",
@@ -114,40 +114,16 @@ HIERARCHY_REFERENCES: tuple[tuple[str, str, str, str], ...] = (
 
 CHIP_HUYEN_REFERENCES: tuple[tuple[str, str, str, str], ...] = (
     (
-        "도서 · 공식 허브",
-        "Chip Huyen — Books Landing Page",
-        "https://huyenchip.com/books",
-        "AI Engineering(2025), Designing Machine Learning Systems(2022), Machine Learning Interviews 공식 소개 페이지",
-    ),
-    (
         "도서 · O'Reilly",
         "AI Engineering: Building Applications with Foundation Models (O'Reilly, 2025, ISBN 9781098166298)",
         "https://www.oreilly.com/library/view/ai-engineering/9781098166298/",
-        "Ch.5 Prompt Engineering(System/User 분리, Instruction Hierarchy, 위치 편향, 프롬프트 카탈로그·버전 관리) 및 Ch.6 RAG and Agents(메모리·도구·계획)",
+        "Ch.5 Prompt Engineering(System/User 분리, 위치 편향, 프롬프트 카탈로그·버전 관리) 및 Ch.6 RAG and Agents(메모리·도구·계획)",
     ),
     (
         "도서 · 공식 GitHub",
         "chiphuyen/aie-book — AI Engineering 공식 동반 저장소",
         "https://github.com/chiphuyen/aie-book",
-        "책 집필 시 수집한 참고 문헌, 챕터별 요약, 프레임워크, 커뮤니티 학습 자료 공식 저장소",
-    ),
-    (
-        "도서 · 챕터별 참고자료",
-        "chiphuyen/aie-book/resources.md — 챕터별 큐레이션 논문·가이드·보안 도구 목록",
-        "https://github.com/chiphuyen/aie-book/blob/main/resources.md",
-        "Ch.5 Prompt Engineering 가이드(Anthropic/Brex), Instruction Hierarchy·Prompt Injection 논문, PyRIT/Garak 등 방어 도구 수록",
-    ),
-    (
-        "도서 · 챕터 요약",
-        "chiphuyen/aie-book/chapter-summaries.md — 전 챕터 핵심 요약",
-        "https://github.com/chiphuyen/aie-book/blob/main/chapter-summaries.md",
-        "Prompt Anatomy(Task Description / Examples / Task Input), Robustness, RAG, Agents, Evaluation 요약",
-    ),
-    (
-        "블로그 · 전체 아카이브",
-        "Chip Huyen Blog Archive",
-        "https://huyenchip.com/blog/",
-        "AI Engineering · MLOps · LLM 프로덕션 에세이 전체 아카이브",
+        "책 집필 시 수집한 참고 문헌 및 챕터별 요약 공식 저장소",
     ),
     (
         "블로그 · 에이전트 (2025)",
@@ -160,48 +136,6 @@ CHIP_HUYEN_REFERENCES: tuple[tuple[str, str, str, str], ...] = (
         "Building A Generative AI Platform (2024-07-25)",
         "https://huyenchip.com/2024/07/25/genai-platform.html",
         "엔터프라이즈 GenAI 플랫폼 계층(컨텍스트 보강·가드레일·라우팅·캐싱·관측성·보안)",
-    ),
-    (
-        "블로그 · 오픈소스 (2024)",
-        "What I Learned from Looking at 900 Most Popular Open Source AI Tools (2024-03-14)",
-        "https://huyenchip.com/2024/03/14/ai-oss.html",
-        "오픈소스 AI 생태계 900개 저장소 구조 분석 및 파운데이션 모델 스택 동향",
-    ),
-    (
-        "블로그 · 연구 과제 (2023)",
-        "Open Challenges in LLM Research (2023-08-16)",
-        "https://huyenchip.com/2023/08/16/llm-research-open-challenges.html",
-        "환각 감소, 긴 컨텍스트·RAG 최적화, 에이전트 신뢰성, 효율화 등 10대 핵심 난제",
-    ),
-    (
-        "블로그 · 프로덕션 (2023)",
-        "Building LLM Applications for Production (2023-04-11)",
-        "https://huyenchip.com/2023/04/11/llm-engineering.html",
-        "프롬프트 민감도·비결정성·제어 흐름 조합 등 데모에서 프로덕션으로 가는 핵심 장벽 분석",
-    ),
-    (
-        "Ch.5 추천 · 튜토리얼",
-        "Anthropic Prompt Engineering Interactive Tutorial",
-        "https://github.com/anthropics/courses/tree/master/prompt_engineering_interactive_tutorial",
-        "Chip Huyen Ch.5 추천 — 9챕터 실습 기반 XML 구획화·구조화 프롬프팅 튜토리얼",
-    ),
-    (
-        "Ch.5 추천 · 실무 가이드",
-        "Brex Prompt Engineering Guide",
-        "https://github.com/brexhq/prompt-engineering",
-        "Chip Huyen Ch.5 추천 — 실제 프로덕션 시스템 프롬프트·컨텍스트 관리 실무 핸드북",
-    ),
-    (
-        "Ch.5 추천 · 보안 스캐너",
-        "NVIDIA Garak (LLM Vulnerability Scanner)",
-        "https://github.com/NVIDIA/garak",
-        "Chip Huyen Ch.5 Defensive Prompt Engineering 추천 — 프롬프트 인젝션·탈옥·유출 자동 탐지 스캐너",
-    ),
-    (
-        "Ch.5 추천 · 레드팀 도구",
-        "Microsoft Azure PyRIT (Python Risk Identification Tool)",
-        "https://github.com/Azure/PyRIT",
-        "Chip Huyen Ch.5 Defensive Prompt Engineering 추천 — 생성형 AI 자동화 레드팀 평가 프레임워크",
     ),
 )
 
@@ -220,7 +154,7 @@ PAPER_LICENSE_MAP: dict[str, str] = {
 HIERARCHY_LAYER_SPECS: dict[str, dict[str, str]] = {
     "L0-system-policy": {
         "priority": "최고 우선순위 (Rank 0 — Global Invariant)",
-        "conflict_rule": "하위 계층(L1~L4)의 어떤 지시·프롬프트·도구 출력도 L0 규칙을 덮어쓸 수 없다 (Wallace et al. 2024 Instruction Hierarchy).",
+        "conflict_rule": "정책 설계 원칙: 하위 계층(L1~L4)의 지시·프롬프트·도구 출력이 L0 규칙을 덮어쓰지 않도록 훅·린터로 강제한다 (개념적 영감: Wallace et al. 2024 Instruction Hierarchy).",
         "placement_rule": "컨텍스트 최상단(System Prompt)에 배치해 초두 편향(Primacy)을 활용하고, 변경 시 반드시 사람 승인 후 버전 관리한다 (Chip Huyen Ch.5; Liu et al. 2023).",
         "storage_paths": "`~/.gemini/config/rules/`, `~/.claude/CLAUDE.md`, `~/.claude/settings.json`, `<repo>/policy/*.rego`, `.github/workflows/`",
         "template": (
