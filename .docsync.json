@@ -1,17 +1,32 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "repository": "coralstay/central-docs-collector",
+  "project_type": "cli_engine",
   "mode": "tool",
+  "documents": {
+    "architecture": "docs/GUIDE.md",
+    "cli_contract": "docs/GUIDE.md",
+    "security": "docs/GUIDE.md",
+    "docs_index": "docs/",
+    "verification": "docs/docsync/VERIFICATION.md"
+  },
+  "not_applicable": {
+    "cicd": "원격 지속적 통합 워크플로가 없는 로컬 명령줄 도구이며, 로컬 unittest·ruff·source-header·docsync로 검증합니다.",
+    "references": "저장소 내부에 별도 references/ 디렉터리를 두지 않으며, 적용 표준과 문헌 출처는 소스 헤더와 docs/GUIDE.md에 기재합니다."
+  },
+  "readme_format": {
+    "files": [
+      "README.md",
+      "docs/GUIDE.md"
+    ],
+    "check_summary_card": true,
+    "check_sections": true,
+    "forbid_heading_emoji": true,
+    "check_relative_links": true,
+    "check_tables": true
+  },
   "facts_output": "docs/docsync/facts.v1.json",
   "evidence_output": "docs/docsync/evidence.v1.json",
   "verification_doc": "docs/docsync/VERIFICATION.md",
-  "legacy_dir": "docs/.legacy",
-  "claim_lint": {
-    "files": [
-      "README.md"
-    ],
-    "check_relative_links": true,
-    "check_make_targets": false,
-    "check_format_spec": true
-  }
+  "legacy_dir": "docs/.legacy"
 }
