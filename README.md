@@ -2,7 +2,27 @@
 
 `~/githubs`(및 형제 `~/github-gardenning`) 워크스페이스의 설계·운영·보안·의사결정 문서·Git 커밋 이력과
 4대 글로벌 AI 경로(`~/.claude`, `~/.gemini`, `~/.codex`, `~/.cursor`)의 전역 규칙·메모리·플랜·스킬·훅·프롬프트 기록을
-`~/central-docs`에 **평탄 사본 + L0~L4 프롬프트 계층 기반 `by-repo/<저장소>/` 트리**로 통합 수집하는 단일 Python CLI입니다.
+`~/central-docs`에 **평탄 사본 + L0~L4 프롬프트 계층 기반 `by-repo/<저장소>/` 트리**로 통합 수집하는 단일 Python 명령줄 인터페이스(Command-Line Interface)입니다.
+
+## 시스템 아키텍처
+
+```mermaid
+flowchart LR
+    Repos["~/githubs · ~/github-gardenning<br/>설계·운영·ADR·Git 이력"] --> San["6계층 민감정보·법적위험 정화 필터<br/>자격증명 · 개인정보 · 저작권 · 로컬 경로"]
+    AI["~/.claude · ~/.gemini<br/>~/.codex · ~/.cursor"] --> San
+    San --> Flat["~/central-docs/ 평탄 사본<br/>INDEX.md · MANIFEST.json · COVERAGE_AUDIT.md"]
+    San --> Layers["by-repo/<저장소>/ (L0~L4 트리)<br/>prompts/ · trajectories/ · prompt-hierarchy/"]
+```
+
+## 저장소 구조
+
+```text
+central-docs-collector/
+├── central-docs-collector.py                # 실행 진입점 (~/githubs/bin/central-docs 심볼릭 링크 대상)
+├── collector/                               # 수집·분류·5계층 인덱싱·6계층 정화 필터 핵심 모듈
+├── test_*.py (6개 스위트)                   # 단위·행위·차분·변이·속성 기반 검증 테스트
+└── docs/docsync/                            # docsync 사실 원장 및 증거 매니페스트
+```
 
 ## 주요 산출물 (`~/central-docs/`)
 
