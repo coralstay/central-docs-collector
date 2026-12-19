@@ -11,7 +11,7 @@ flowchart LR
     Repos["~/githubs · ~/github-gardenning<br/>설계·운영·ADR·Git 이력"] --> San["6계층 민감정보·법적위험 정화 필터<br/>자격증명 · 개인정보 · 저작권 · 로컬 경로"]
     AI["~/.claude · ~/.gemini<br/>~/.codex · ~/.cursor"] --> San
     San --> Flat["~/central-docs/ 평탄 사본<br/>INDEX.md · MANIFEST.json · COVERAGE_AUDIT.md"]
-    San --> Layers["by-repo/<저장소>/ (L0~L4 트리)<br/>prompts/ · trajectories/ · prompt-hierarchy/"]
+    San --> Layers["by-repo/{저장소}/ (L0~L4 트리)<br/>prompts/ · trajectories/ · prompt-hierarchy/"]
 ```
 
 ## 저장소 구조
@@ -20,7 +20,7 @@ flowchart LR
 central-docs-collector/
 ├── central-docs-collector.py                # 실행 진입점 (~/githubs/bin/central-docs 심볼릭 링크 대상)
 ├── collector/                               # 수집·분류·5계층 인덱싱·6계층 정화 필터 핵심 모듈
-├── test_*.py (6개 스위트)                   # 단위·행위·차분·변이·속성 기반 검증 테스트
+├── test_*.py (11개 스위트)                  # 단위·행위·차분·변이·속성 기반 검증 테스트
 └── docs/docsync/                            # docsync 사실 원장 및 증거 매니페스트
 ```
 
